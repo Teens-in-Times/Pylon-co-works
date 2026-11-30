@@ -1419,28 +1419,22 @@ fn setup_spawn_default_agent_connect(app: &tauri::App, default_runtime_connectin
 /// （announce=false，不广播 GUI 状态）。
 fn setup_install_gateway_ingest_handler<R: tauri::Runtime>(app: &tauri::App<R>) {
     let app_handle = app.handle().clone();
-    let window = app.get_webview_window("main").map(|w| w.as_ref().window());
     app.state::<AppState>()
         .gateway
         .set_ingest_handler(Arc::new(move |resolved| {
             let app = app_handle.clone();
-            let window = window.clone();
             let resolved = resolved.clone();
             tokio::spawn(async move {
                 let state = app.state::<AppState>();
-                let Some(window) = window else {
-                    tracing::warn!("gateway ingest 缺少宿主窗口，等待重试");
-                    state.gateway.rollback_ingest_seen(&resolved);
-                    return;
-                };
-                dispatch_gateway_ingest(&state, &window, &resolved).await;
+                let window = app.get_webview_window("main").map(|w| w.as_ref().window());
+                dispatch_gateway_ingest(&state, window.as_ref(), &resolved).await;
             });
         }));
 }
 
 async fn dispatch_gateway_ingest<R: tauri::Runtime>(
     state: &AppState,
-    window: &tauri::Window<R>,
+    window: Option<&tauri::Window<R>>,
     resolved: &gateway::ResolvedIngest,
 ) {
     // I12-W4：route 绑定强制（决策纯函数 resolve_ingest_agent，
@@ -1521,20 +1515,15 @@ async fn dispatch_gateway_ingest<R: tauri::Runtime>(
     // 不在 dispatcher 主循环）。gate → 丢弃（helper 已对齐
     // 既有失败路径的 rollback_seen 语义）；transform → 改写
     // content 后继续；超时/桥未就绪 → 原文放行（fail-open）。
-    let content = match crate::hook_bridge::message_received_hook_outcome(
-        state,
-        Some(window),
-        resolved,
-    )
-    .await
-    {
-        crate::hook_bridge::MessageReceivedDecision::Continue { content } => content,
-        crate::hook_bridge::MessageReceivedDecision::Drop => return,
-    };
+    let content =
+        match crate::hook_bridge::message_received_hook_outcome(state, window, resolved).await {
+            crate::hook_bridge::MessageReceivedDecision::Continue { content } => content,
+            crate::hook_bridge::MessageReceivedDecision::Drop => return,
+        };
     if let Err(error) = send_prompt_core(
         state,
         &runtime,
-        Some(window),
+        window,
         &state.gateway,
         &crate::session::PromptContext {
             origin: crate::session::PromptOrigin::Gateway,

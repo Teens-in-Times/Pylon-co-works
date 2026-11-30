@@ -487,7 +487,7 @@ impl AppState {
         &self,
         runtime: &Arc<AgentRuntime>,
         agent_id: &str,
-        window: &tauri::Window<R>,
+        window: Option<&tauri::Window<R>>,
     ) -> Result<(), String> {
         let lifecycle_status = || {
             runtime
@@ -513,6 +513,9 @@ impl AppState {
                 "agent activation did not complete: {agent_id} ({status:?})"
             ));
         }
+        let window = window.ok_or_else(|| {
+            format!("gateway ingest cannot start {agent_id} without a host window")
+        })?;
         let agent = self
             .config
             .agents

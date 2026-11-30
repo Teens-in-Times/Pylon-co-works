@@ -1096,7 +1096,9 @@ mod tests {
             let activation = runtime.agent_lifecycle.lock().await;
             runtime.agent_runtime.lock().unwrap().status = pending;
             let window = harness.window().as_ref().window();
-            let delivery = crate::dispatch_gateway_ingest(&state, &window, &resolved);
+            // A connected agent can also deliver while the main window is absent.
+            let host_window = (index == 0).then_some(&window);
+            let delivery = crate::dispatch_gateway_ingest(&state, host_window, &resolved);
             tokio::pin!(delivery);
             tokio::select! {
                 biased;
@@ -1135,7 +1137,7 @@ mod tests {
         let window = harness.window().as_ref().window();
         crate::dispatch_gateway_ingest(
             &state,
-            &window,
+            Some(&window),
             &accept_platform_message(&harness).unwrap(),
         )
         .await;
@@ -1147,7 +1149,7 @@ mod tests {
             .unwrap()
             .insert(agent.to_string(), saved);
         let retry = accept_platform_message(&harness).expect("failed handshake must allow replay");
-        crate::dispatch_gateway_ingest(&state, &window, &retry).await;
+        crate::dispatch_gateway_ingest(&state, Some(&window), &retry).await;
         assert_eq!(outgoing_prompt_count(&runtime), 1);
         assert!(accept_platform_message(&harness).is_none());
     }
@@ -1158,8 +1160,12 @@ mod tests {
         let harness = gateway_harness(agent, "gateway:\n  unbound_policy: reject\n").await;
         let state = harness.state();
         let resolved = accept_platform_message(&harness).unwrap();
-        crate::dispatch_gateway_ingest(&state, &harness.window().as_ref().window(), &resolved)
-            .await;
+        crate::dispatch_gateway_ingest(
+            &state,
+            Some(&harness.window().as_ref().window()),
+            &resolved,
+        )
+        .await;
         assert_eq!(outgoing_prompt_count(&harness.runtime(agent).unwrap()), 0);
         assert!(accept_platform_message(&harness).is_none());
     }
