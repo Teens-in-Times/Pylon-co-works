@@ -211,6 +211,8 @@ sequenceDiagram
 #423（审批线收口：InteractionLedger 三 store 合一 + 快照面 wire 收敛，#417 裁决批）：同一审批请求原先写 2-3 处（`pending_permissions` + `private_interactions` + `InteractionQueue`）——一致性靠手工同步。现收口为宿主单一登记面 `src-tauri/src/interaction_ledger.rs`（挂 `AgentRuntime.ledger`）：admit（权限/私有桥双入口，一次完成 store 写 + queue 登记 + 事件 json 构造，三份 admit 事件现存差异逐字段保留——restore 回灌 provider/agentId 置空串；问题桥 admit 时把 minted question id 回写进事件 payload，作为 wire 快照下 CLI/GUI 应答 values key 的唯一来源）、settle / restore（发送失败回插 + queue 回灌，#98 P2-1 语义单点化）、`drain_disconnected`（dead runtime 与客户端替换共用三 store 清理单点）。超时判定归队列权威：两条 sweep 合一为 `sweep_interaction_timeouts`（watcher 5s 粒度与广播次序不变），判定接线 #416 下沉的 `queue.drain_expired`（`now > deadline` 严格边界，与原 store 级 `elapsed > 300_000ms` 逐 ms 等价）；`resolve_pending` 锁内复核/锁外发送/失败 restore 序不变（复核谓词与移除收进 ledger 单临界区）。快照面单源：`interaction_list`（CLI）不再遍历两 store，改读 `queue.snapshot()` 输出 wire 形状（`pending_interactions_wire` 扩展 provider/deadlineMs 字段，与 agent_status 的 pendingInteractions 同一投影；空 provider 反查回填），CLI 消费侧 `normalizeWireInteractionEntry` 重建旧 item 形状（parity 测试钉住，对外表面不变）；超时默认回包裁决仍在 `protocol_adapter/interaction_bridge.rs`。`respond_interaction` 的应答构造臂已归位 `protocol_adapter/private_ext.rs` 单点 `build_interaction_response`（#569，行为不变）；`kind` 契约（#436 裁决）：诊断元数据——不参与路由（路由权威＝账本按 request_id 的登记），私有臂不复核，permission 兜底臂保留既有 `approval` 字面校验（历史行为，GUI wire 单点恒发 'approval'）。`approve_tool_call` 已定向化（#568，同批裁决）：按必填 `agentId` 直接定位目标 runtime 应答（与 `respond_interaction` 同一寻址语义），目标 runtime 不存在显式报错 `agent runtime not found`，不再跨 runtime 遍历——遍历形态在请求 id 撞在不同 runtime 时存在误写首个的理论面；同 id 请求挂在其他 runtime 时定向查找不触达，身份不符不误写由 `resolve_pending` 锁内复核（C4 generation + 选项契约）兜底。生产应答路径仍以 `respond_interaction` 为单一入口（GUI `permissionController` 经 interactionTransport、CLI 经 `interaction_list` 投影回传），`approve_tool_call` 保留为定向直答命令（当前无前端生产消费者）。
 
 
+前端 canonical cursor 为每个 owner 隔离补读任务。forget 或重新 seed 后，旧回包不能重新发布事件或倒退水位。打开会话时同一个导航请求覆盖切换 Agent、选择会话和开页，后一次操作优先。仅 usage 变化时，工作台复用消息和工具活动的位置，右栏复用已完成消息的搜索索引。
+
 ### 8.2 当前恢复路径
 
 ```mermaid
@@ -276,6 +278,13 @@ Agentsheet 空态使用输入优先的双层 Composer seam：context row 承载 
 
 ### 8.4 当前本地存储
 
+L3 裁剪按单元验证保存的 segments、来源重折摘要和回放所需的跨度、版本等元数据，全部一致才会删除原行。首个 delta 已批量合并时，起点使用其逻辑跨度。校验失败会标为 mismatch，compact 分页改用仍在库中的来源行。每个单元在独立写事务内处理；并发写入和暂停续跑仍从有序的待处理键继续。旧版本若已删除来源且唯一聚合损坏，当前数据库无法还原那些原文。
+
+删除 Profile 后，会话的 `profileId` 指向当前配置，`historyProfileId` 保存原日志归属。发送、恢复、搜索、删除和取证按原 owner 访问同一条历史。SQLite v19 对旧库只修复能唯一对应到已退役 Profile 的本地生成会话。并存的多个 owner 保留现场。
+
+Tauri 通过 `user_data_save` 的 `replaceSession` 形状按 id 替换既有行，携带 `expectedRevision`。跨写者冲突后需要先重读 SQLite。首次保存、结构变动与跨行合并仍可提交完整快照。本地列表达到 128 条后使用带代号的快照，每个改动过的会话使用独立键保存字段变动。已经打开的窗口核对代号后写入，备份和冷启动组合读取，新快照发布后回收旧行键。配置文件导入导出共用 16 MiB UTF-8 上限，导入成功会等待涉及的身份和保留策略写入。
+
+
 SQLite schema 当前包括：
 
 - `session_state_snapshots`：owner-keyed usage/commands 等可恢复快照；不是历史存储。
@@ -286,6 +295,12 @@ SQLite schema 当前包括：
 - `retention_policy`：保留策略（默认永久保存，D-15 契约不变）。`msg_repo/retention.rs` 负责策略存取、预览与清理。按条数清理在同一写事务中统计超额 owner，分别用复合主键定位序号边界并删除旧行，支持稀疏序号。#110 F3 另加墓碑事件清扫与 WAL 维护：后台每 10 分钟（启动即跑一次）回收 `state='deleted'` 且 `owner_scope='exact'` 墓碑中超过 `TOMBSTONE_EVENT_GRACE_DAYS`（7 天，留误删取证窗口）的遗留事件，并执行 `PRAGMA wal_checkpoint(TRUNCATE)`（WAL 长期不 checkpoint 时只增不减）。
 
 Tauri 模式以 SQLite 为唯一权威；localStorage 只作带逐域 revision 与 `clean/pending/stale` 标记的非权威缓存。后端不可用时缓存仅供展示，Identity mutation 被阻断；重试会先清失败 pending，再以 SQLite 权威回读覆盖缓存。只有后端明确无行时才允许 expected revision 0 的冷启动导入。Browser 模式由 localStorage adapter 单独承担该模式权威。#448（#321 决议）把 identity 之外的三个域也收敛到后端权威：输入预测设置（含凭据）、全局审批模式、自定义主题预设——browser 预览的 localStorage 直写分支永续保留；identity 写穿协议整体与 `user_session_patch` 行级修订列为后续阶段另批评估。
+
+文件保存比较当前落盘内容后原子写入，成功回执携带完整的新基线。编辑器丢弃输入期间到达的旧探测结果。浏览器向 Agent 生成草稿前同时核对页签与文档修订号，同址重载也会清除旧正文。平台网关使用已判定的来源类型，等待在途握手后投递；连接失败释放该入站消息的去重标记，重放可以重试。
+
+ACP 诊断环以共享不可变记录生成快照，JSONL 按剩余字节预算编码。stderr 一行超过 65,536 字节时用长度标记替代该行，继续读取下一行。文件读取在分配响应前执行既有大小限制。静态 Markdown 缓存按输入字符和 AST 节点同时计费。插件取消监听或一次性计时器结束后，scope 释放对应资源与回调引用。
+
+导入带多个 /clear 分段的 Claude 历史时，列举阶段记录各段的字节范围与摘要。详情只读并核验选中段，发现源文件变化时中止本次读取，并提示重新扫描。已有导入按来源身份去重，显式要求分叉时创建独立会话。缺少来源信息的旧导入保留原归属。
 
 ## 9. Agent Runtime 生命周期
 
@@ -478,7 +493,7 @@ Browser Sheet 的原生可见性只响应活动态、模态覆盖层和运行阶
 
 文件、文档、外部资源和成果在现代聊天中采用轻边框内容面，在经典终端中采用紧凑的分隔行。两种模式均可关闭输入区的失败提示，关闭时保留草稿。会话诊断卡按事件 ID 记录运行期间的隐藏状态，渲染器重挂或刷新同一会话时保持隐藏，新错误仍会显示。隐藏只影响对话中的卡片，诊断数据仍由会话文档提供。
 
-跨会话搜索先通过 evt_search 取得命中位置，然后按 owner 分批调用 evt_search_rows，每次至多八个位置。多个命中落在同一持久化 turn.unit 时只传一次；实时折叠的 delta 批按每个命中游标重新取可能不同的后缀。读取失败进入可重试错误态；点击结果把关键词交给完整会话的搜索消费者以切换匹配项，不把局部投影 messageId 当作稳定定位锚。存档页等待真实 Agent 配置就绪后读取，支持先筛选后分页、刷新及过期响应隔离。
+搜索框等待 150 ms 输入停顿，并在输入变化时取消旧查询后续的取页和投影。历史搜索最多复核 50 条候选，第 51 条只用于提示仍有候选。原生搜索在同一 SQLite 读事务保持原有 owner 元组与 sequence 顺序。常规 owner 数量不超过 256 时可以在填满结果后停止遍历。跨会话搜索先通过 evt_search 取得命中位置，然后按 owner 分批调用 evt_search_rows，每次至多八个位置。多个命中落在同一持久化 turn.unit 时只传一次；实时折叠的 delta 批按每个命中游标重新取可能不同的后缀。读取失败进入可重试错误态；点击结果把关键词交给完整会话的搜索消费者以切换匹配项，不把局部投影 messageId 当作稳定定位锚。存档页等待真实 Agent 配置就绪后读取，支持先筛选后分页、刷新及过期响应隔离。
 
 工作页之间返回聊天必须先恢复目标 Agent 运行时与会话归属。浏览器保存发起的 Sheet/Session 标识，文件关联按 AgentContextKey 匹配；两者均使用归属事务。Sheet 会话记忆仅写入对应 Agent/Profile 的选择，迟到的切换通知恢复有效记忆，不清空刚恢复的会话。正文、左右栏共享同一归属上下文；旧的跨 Agent 错误记忆被过滤为可重新选择的空态。
 

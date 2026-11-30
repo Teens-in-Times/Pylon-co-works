@@ -2,7 +2,7 @@
  * searchService — 跨会话搜索统一入口。
  *
  * A1-c P5/B6 + #445：Tauri 模式两阶段 canonical 搜索——后端 evt_search 在
- * raw/typed payload + eventType 上 LIKE 出**命中行**（owner 定位 + sequence，limit 50），
+ * raw/typed payload + eventType 上 LIKE 出**命中行**（owner 定位 + sequence，最多取 51 条候选），
  * 前端按 owner 分组后对命中行分批经 `evt_search_rows` 拉行 → projectMessagesFromCanonical
  * → 消息文本精确复核。匹配与命中同源（投影复核），IPC 从「候选 owner 全量流」降为
  * 「命中行集」。browser 模式回退本地快照扫描（snapshotSearch）。
@@ -23,7 +23,7 @@ import { createSearchSnippetMatcher } from './searchSnippet.ts'
 import type { SearchProvider } from '../../contracts/searchProvider.ts'
 import { getPluginServiceRegistry } from '../../plugin-runtime/runtimeServices.ts'
 
-/** 单次搜索返回上限（同 limit 语义；达上限视为截断）。 */
+/** 每次精确复核的候选数。多取的一行只用于判定是否还有候选。 */
 export const BACKEND_SEARCH_LIMIT = 50
 
 /** UI 搜索命中：统一形状（含 owner agentId 供 owner-aware 导航）。 */
