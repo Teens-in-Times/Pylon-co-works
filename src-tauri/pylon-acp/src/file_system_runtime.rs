@@ -1,6 +1,7 @@
 //! Filesystem request runtime adapted from codeg's file_system_runtime.rs.
 //! All operations are bounded and routed through the existing FsAccessPolicy.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,23 +62,41 @@ impl FileSystemRuntime {
             .acquire_owned()
             .await
             .map_err(|_| FsFailure::Other("filesystem runtime is closed".to_string()))?;
-        let metadata = tokio::time::timeout(IO_TIMEOUT, tokio::fs::metadata(path))
+        let file = tokio::time::timeout(IO_TIMEOUT, tokio::fs::File::open(path))
             .await
-            .map_err(|_| FsFailure::Other("filesystem metadata timed out".to_string()))?
-            .map_err(|e| io_failure(path, e))?;
+            .map_err(|_| FsFailure::Other("filesystem read timed out".into()))?
+            .map_err(|error| io_failure(path, error))?;
+        let metadata = tokio::time::timeout(IO_TIMEOUT, file.metadata())
+            .await
+            .map_err(|_| FsFailure::Other("filesystem metadata timed out".into()))?
+            .map_err(|error| io_failure(path, error))?;
         if !super::fs_policy::read_size_allowed(metadata.len()) {
-            return Err(FsFailure::Other("file exceeds maximum size".to_string()));
+            return Err(FsFailure::Other("file exceeds maximum size".into()));
         }
-        let content = tokio::time::timeout(IO_TIMEOUT, tokio::fs::read_to_string(path))
+        let response_too_large = || FsFailure::Other("read response exceeds maximum size".into());
+        if metadata.len() > MAX_READ_RESPONSE_BYTES as u64 {
+            return Err(response_too_large());
+        }
+        // A file may grow after metadata, or report size zero on a virtual filesystem.
+        let file = file.into_std().await;
+        let read = tokio::task::spawn_blocking(move || {
+            // Keep the permit until the actual read finishes, even on caller timeout.
+            let _permit = permit;
+            let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
+            file.take(MAX_READ_RESPONSE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            Ok::<_, std::io::Error>(bytes)
+        });
+        let bytes = tokio::time::timeout(IO_TIMEOUT, read)
             .await
-            .map_err(|_| FsFailure::Other("filesystem read timed out".to_string()))?
-            .map_err(|e| io_failure(path, e))?;
-        drop(permit);
-        if content.len() > MAX_READ_RESPONSE_BYTES {
-            return Err(FsFailure::Other(
-                "read response exceeds maximum size".to_string(),
-            ));
+            .map_err(|_| FsFailure::Other("filesystem read timed out".into()))?
+            .map_err(|error| FsFailure::Other(error.to_string()))?
+            .map_err(|error| io_failure(path, error))?;
+        if bytes.len() > MAX_READ_RESPONSE_BYTES {
+            return Err(response_too_large());
         }
+        let content = String::from_utf8(bytes)
+            .map_err(|_| FsFailure::Other("stream did not contain valid UTF-8".into()))?;
         if started.elapsed().as_millis() > SLOW_OPERATION_MS {
             tracing::debug!(path = %path.display(), "slow ACP filesystem read");
         }
@@ -175,6 +194,39 @@ mod tests {
             .await
             .is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn read_limits_distinguish_response_file_and_utf8_errors() {
+        let root = root();
+        let path = root.join("input");
+        let runtime = FileSystemRuntime::new_strict(&root).unwrap();
+        std::fs::write(&path, "x".repeat(MAX_READ_RESPONSE_BYTES)).unwrap();
+        assert_eq!(
+            runtime.read_text_file(&path).await.unwrap().len(),
+            MAX_READ_RESPONSE_BYTES
+        );
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_READ_RESPONSE_BYTES as u64 + 1).unwrap();
+        assert_eq!(
+            runtime.read_text_file(&path).await.unwrap_err().message(),
+            "read response exceeds maximum size"
+        );
+        file.set_len(crate::fs_policy::MAX_FILE_SIZE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            runtime.read_text_file(&path).await.unwrap_err().message(),
+            "file exceeds maximum size"
+        );
+        drop(file);
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(runtime
+            .read_text_file(&path)
+            .await
+            .unwrap_err()
+            .message()
+            .contains("UTF-8"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// #354：运行时负路径分类——缺失文件/缺失父目录 → NotFound（带请求 uri），

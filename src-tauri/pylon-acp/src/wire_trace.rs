@@ -312,11 +312,16 @@ impl AcpWireHub {
     /// CR-001：seq 在 records 锁外分配，并发下 enqueue 落序可能偏离 seq 序——
     /// 快照返回前按 monotonicSeq 排齐，消费方可直接依赖 seq 全序。
     pub fn snapshot(&self) -> Vec<WireRecord> {
-        let records = self
-            .records
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        order_snapshot(records.iter().map(|record| (**record).clone()).collect())
+        self.shared_snapshot()
+            .iter()
+            .map(|record| (**record).clone())
+            .collect()
+    }
+
+    /// Ordered immutable records for serialization without copying payload trees.
+    pub fn shared_snapshot(&self) -> Vec<Arc<WireRecord>> {
+        let handles = self.records.lock().unwrap().iter().cloned().collect();
+        order_snapshot(handles)
     }
 
     /// Capture an outbound JSON-RPC request at the transport boundary.
@@ -333,22 +338,29 @@ impl AcpWireHub {
     /// ordinal metadata must use this seam so body and metadata cannot drift
     /// across concurrent ring-buffer writes.
     pub fn snapshot_jsonl(&self, max_bytes: usize) -> WireJsonlSnapshot {
-        let records = self.snapshot();
-        let mut data = String::new();
+        let records = self.shared_snapshot();
+        let mut output = BudgetedJsonl {
+            bytes: Vec::new(),
+            limit: max_bytes,
+        };
         let mut kept = 0;
         for record in &records {
-            let line = serde_json::to_string(record)
-                .unwrap_or_else(|_| r#"{"error":"wire_record_serialization_failed"}"#.to_string());
-            let extra = line.len().saturating_add(usize::from(kept > 0));
-            if extra > max_bytes.saturating_sub(data.len()) {
+            let start = output.bytes.len();
+            if kept > 0 {
+                if start == max_bytes {
+                    break;
+                }
+                output.bytes.push(b'\n');
+            }
+            if serde_json::to_writer(&mut output, record.as_ref()).is_err() {
+                // WireRecord consists only of JSON values and strings. The only
+                // fallible operation is writing past the caller's byte limit.
+                output.bytes.truncate(start);
                 break;
             }
-            if kept > 0 {
-                data.push('\n');
-            }
-            data.push_str(&line);
             kept += 1;
         }
+        let data = String::from_utf8(output.bytes).expect("serde_json writes UTF-8");
         let retained = &records[..kept];
         let complete = kept == records.len();
         WireJsonlSnapshot {
@@ -365,9 +377,28 @@ impl AcpWireHub {
 }
 
 /// 按 monotonicSeq 排序（CR-001：seq 分配与 enqueue 非原子的落序修正）。
-fn order_snapshot(mut records: Vec<WireRecord>) -> Vec<WireRecord> {
+fn order_snapshot(mut records: Vec<Arc<WireRecord>>) -> Vec<Arc<WireRecord>> {
     records.sort_unstable_by_key(|record| record.monotonic_seq);
     records
+}
+
+struct BudgetedJsonl {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BudgetedJsonl {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn build_record(
@@ -992,7 +1023,7 @@ mod tests {
             );
         }
         let snap = hub.snapshot();
-        let mut shuffled = snap;
+        let mut shuffled: Vec<_> = snap.into_iter().map(Arc::new).collect();
         shuffled.reverse(); // 模拟乱序落序
         let sorted = order_snapshot(shuffled);
         let seqs: Vec<u64> = sorted.iter().map(|record| record.monotonic_seq).collect();

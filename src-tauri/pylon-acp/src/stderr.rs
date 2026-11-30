@@ -80,6 +80,48 @@ pub fn extract_stderr_code(line: &str) -> Option<String> {
     code_from_fields(&stderr_fields(line)?)
 }
 
+// A single provider log line must not hold the whole stderr pipe or grow the
+// diagnostic processing heap without bound. Omit the entire oversized record
+// so splitting a credential at this boundary cannot expose a partial value.
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+fn next_stderr_line(reader: &mut impl BufRead) -> std::io::Result<Option<(String, bool)>> {
+    let mut bytes = Vec::new();
+    let mut length = 0usize;
+    let terminated = loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if length == 0 {
+                return Ok(None);
+            }
+            break false;
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let used = newline.unwrap_or(chunk.len());
+        length = length.saturating_add(used);
+        if length <= MAX_STDERR_LINE_BYTES {
+            bytes.extend_from_slice(&chunk[..used]);
+        }
+        reader.consume(used + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break true;
+        }
+    };
+    if length > MAX_STDERR_LINE_BYTES {
+        return Ok(Some((
+            format!("[stderr line omitted: {length} bytes]"),
+            false,
+        )));
+    }
+    if terminated && bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    match String::from_utf8(bytes) {
+        Ok(line) => Ok(Some((line, true))),
+        Err(_) => Ok(Some(("[stderr line omitted: invalid UTF-8]".into(), false))),
+    }
+}
+
 pub fn spawn_stderr_reader(
     stderr: std::process::ChildStderr,
     agent_name: &str,
@@ -90,7 +132,8 @@ pub fn spawn_stderr_reader(
     let agent_name_stderr = agent_name.to_string();
     let stderr_logs = runtime_logs.clone();
     std::thread::spawn(move || {
-        for l in BufReader::new(stderr).lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stderr);
+        while let Ok(Some((l, raw_available))) = next_stderr_line(&mut reader) {
             if !l.is_empty() {
                 stderr_tail.push(&l);
                 let safe = pylon_foundations::sanitize::sanitize_message(&l);
@@ -132,7 +175,7 @@ pub fn spawn_stderr_reader(
                     // LOG-03：增量字段——category=stderr（监控窗口可独立筛选原始 stderr，
                     // 与结构化后端日志分离，§5.14"原始 stderr 不应和结构化错误混在默认
                     // 错误列表"）；code=结构化 JSON 顶层 code（agent 自报码，与 DEL-05
-                    // wire_code 词汇分离，不发明新码）；rawAvailable=true（真实行文本承载
+                    // wire_code 词汇分离，不发明新码）；rawAvailable 标明是否有可显示的真实行文本（普通行承载
                     // 于 message，区别于历史 B 型占位符"Agent stderr output"）。
                     hub.push_with_context(
                         pylon_foundations::time::Timestamp::now(),
@@ -152,7 +195,7 @@ pub fn spawn_stderr_reader(
                             ),
                             recoverable: None,
                             user_action_required: None,
-                            raw_available: Some(true),
+                            raw_available: Some(raw_available),
                         },
                     );
                 }
@@ -167,6 +210,29 @@ pub const AGENT_STDERR_ECHO_TARGET: &str = "agent_stderr_echo";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drains_oversized_or_invalid_records_before_reading_following_lines() {
+        let mut data = vec![b'x'; MAX_STDERR_LINE_BYTES + 1];
+        data.extend_from_slice("\n好\r\n".as_bytes());
+        data.extend_from_slice(&[0xff, b'\n']);
+        data.extend_from_slice(b"last");
+        let mut reader = BufReader::with_capacity(2, &data[..]);
+        let (marker, raw) = next_stderr_line(&mut reader).unwrap().unwrap();
+        assert!(!raw);
+        assert!(marker.contains(&(MAX_STDERR_LINE_BYTES + 1).to_string()));
+        assert!(!marker.contains('x'));
+        assert_eq!(
+            next_stderr_line(&mut reader).unwrap().unwrap(),
+            ("好".into(), true)
+        );
+        assert!(!next_stderr_line(&mut reader).unwrap().unwrap().1);
+        assert_eq!(
+            next_stderr_line(&mut reader).unwrap().unwrap(),
+            ("last".into(), true)
+        );
+        assert!(next_stderr_line(&mut reader).unwrap().is_none());
+    }
 
     #[test]
     fn structured_string_levels_map_to_canonical_levels() {
