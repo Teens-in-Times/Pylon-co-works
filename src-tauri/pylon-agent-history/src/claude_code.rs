@@ -13,6 +13,7 @@
 //! （带 `stop_reason` 的行即最后一行）才产出——终态行的 content 是完整快照；
 //! usage 同理按 id 只留终值，仅在 `done` 事件带出一次。
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -36,15 +37,10 @@ impl ExternalHistoryParser for ClaudeCodeParser {
     }
 
     fn discover(&self, projects_root: &Path) -> Vec<ExternalSessionSummary> {
-        let mut summaries = Vec::new();
-        for file in jsonl_files(projects_root) {
-            // 扫描只要摘要与事件计数，不构事件载荷（工具输出可达 MB 级）。
-            for segment in parse_file(&file, false) {
-                summaries.push(segment.summary);
-            }
-        }
-        summaries.sort_by(|a, b| a.started_at.cmp(&b.started_at));
-        summaries
+        self.discover_with_paths(projects_root)
+            .into_iter()
+            .map(|(_, summary)| summary)
+            .collect()
     }
 
     fn read(
@@ -53,35 +49,14 @@ impl ExternalHistoryParser for ClaudeCodeParser {
         external_id: &str,
     ) -> Result<ExternalSessionRecord, ExternalHistoryError> {
         let files = jsonl_files(projects_root);
-        // 常规布局的文件名就是首段 sessionId：只解析这一个文件，避免为单会话
-        // 重解析整段历史（导入全部时曾是 O(会话数 × 历史字节)）。
-        if let Some(stem_match) = files
+        let stem_matches = |path: &Path| path.file_stem().is_some_and(|stem| stem == external_id);
+        for path in files
             .iter()
-            .find(|file| file.file_stem().is_some_and(|stem| stem == external_id))
+            .filter(|p| stem_matches(p))
+            .chain(files.iter().filter(|p| !stem_matches(p)))
         {
-            if let Some(record) = read_segment_from_file(stem_match, external_id) {
+            if let Ok(record) = self.read_file(path, external_id) {
                 return Ok(record);
-            }
-        }
-        for file in files {
-            if file.file_stem().is_some_and(|stem| stem == external_id) {
-                continue;
-            }
-            // 滚动链（`/clear` 在同一文件追加新 sessionId）与改名文件：先按原始
-            // 字节过滤，命中才解析——误命中只多一次解析，不会漏。
-            let Ok(content) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            if !content.contains(external_id) {
-                continue;
-            }
-            for segment in parse_content(&file, &content, true) {
-                if segment.summary.external_id == external_id {
-                    return Ok(ExternalSessionRecord {
-                        summary: segment.summary,
-                        events: segment.events,
-                    });
-                }
             }
         }
         Err(ExternalHistoryError::SessionNotFound(
@@ -90,16 +65,40 @@ impl ExternalHistoryParser for ClaudeCodeParser {
     }
 }
 
-fn read_segment_from_file(path: &Path, external_id: &str) -> Option<ExternalSessionRecord> {
-    for segment in parse_file(path, true) {
-        if segment.summary.external_id == external_id {
-            return Some(ExternalSessionRecord {
-                summary: segment.summary,
-                events: segment.events,
-            });
+impl ClaudeCodeParser {
+    /// Keep native file paths for same-scan imports, including non-UTF-8 paths.
+    /// The string in a serialized summary is only for display.
+    pub fn discover_with_paths(
+        &self,
+        root: &Path,
+    ) -> Vec<(std::path::PathBuf, ExternalSessionSummary)> {
+        let mut found = Vec::new();
+        for path in jsonl_files(root) {
+            if let Ok(segments) = parse_file(&path, None) {
+                found.extend(segments.into_iter().map(|s| (path.clone(), s.summary)));
+            }
         }
+        found.sort_by(|(_, a), (_, b)| a.started_at.cmp(&b.started_at));
+        found
     }
-    None
+
+    /// Read one segment from the path discovered in this scan. Rolled and
+    /// renamed transcripts do not need to rediscover every file for each import.
+    pub fn read_file(
+        &self,
+        path: &Path,
+        external_id: &str,
+    ) -> Result<ExternalSessionRecord, ExternalHistoryError> {
+        let segment = parse_file(path, Some(external_id))
+            .map_err(ExternalHistoryError::Io)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| ExternalHistoryError::SessionNotFound(external_id.to_string()))?;
+        Ok(ExternalSessionRecord {
+            summary: segment.summary,
+            events: segment.events,
+        })
+    }
 }
 
 /// 会话根下的 `*/*.jsonl` 两层布局（一层 munged-cwd 目录 + 一层会话文件）。
@@ -244,9 +243,7 @@ impl SegmentBuilder {
             let timestamp = message.timestamp.clone();
             self.emit_message_blocks(&message.message, &timestamp);
         }
-        let title = self
-            .title
-            .or_else(|| self.first_user_text.as_deref().map(truncate_title));
+        let title = self.title.or(self.first_user_text);
         Segment {
             summary: ExternalSessionSummary {
                 agent_id: AGENT_ID.to_string(),
@@ -274,14 +271,10 @@ fn truncate_title(text: &str) -> String {
 
 /// 解析单个 JSONL 文件为段列表（`/clear` 滚动链 ⇒ 多段）。
 /// summary 行的标题记为 pending，赋给其后换出的首个段（文件级摘要语义）。
-fn parse_file(path: &Path, emit_events: bool) -> Vec<Segment> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    parse_content(path, &content, emit_events)
-}
-
-fn parse_content(path: &Path, content: &str, emit_events: bool) -> Vec<Segment> {
+fn parse_file(path: &Path, target_id: Option<&str>) -> std::io::Result<Vec<Segment>> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut buffer = Vec::new();
+    let mut segment_index = 0usize;
     let source_path = path.to_string_lossy().to_string();
     let mut segments: Vec<Segment> = Vec::new();
     let mut builder: Option<SegmentBuilder> = None;
@@ -290,8 +283,12 @@ fn parse_content(path: &Path, content: &str, emit_events: bool) -> Vec<Segment> 
     let mut usage_by_message: std::collections::HashMap<String, Value> =
         std::collections::HashMap::new();
 
-    for line in content.lines() {
-        let line = match serde_json::from_str::<Value>(line) {
+    loop {
+        buffer.clear();
+        if reader.read_until(b'\n', &mut buffer)? == 0 {
+            break;
+        }
+        let line = match serde_json::from_slice::<Value>(&buffer) {
             Ok(line) => line,
             Err(_) => {
                 if let Some(builder) = builder.as_mut() {
@@ -305,7 +302,14 @@ fn parse_content(path: &Path, content: &str, emit_events: bool) -> Vec<Segment> 
         if let (Some(current), Some(id)) = (&builder, session_id) {
             if current.external_id != id {
                 if let Some(finished) = builder.take() {
-                    segments.push(finished.finish());
+                    if target_id == Some(finished.external_id.as_str()) {
+                        return Ok(vec![finished.finish()]);
+                    }
+                    if target_id.is_none() {
+                        segments.push(finished.finish());
+                    }
+                    segment_index += 1;
+                    usage_by_message.clear();
                 }
             }
         }
@@ -327,8 +331,8 @@ fn parse_content(path: &Path, content: &str, emit_events: bool) -> Vec<Segment> 
         if builder.is_none() {
             let id = session_id
                 .map(str::to_string)
-                .unwrap_or_else(|| fallback_segment_id(&segments));
-            let mut fresh = SegmentBuilder::new(&id, &source_path, emit_events);
+                .unwrap_or_else(|| format!("{AGENT_ID}#unlabeled-{segment_index}"));
+            let mut fresh = SegmentBuilder::new(&id, &source_path, target_id == Some(id.as_str()));
             if let Some(title) = pending_title.take() {
                 fresh.title = Some(title);
             }
@@ -337,6 +341,9 @@ fn parse_content(path: &Path, content: &str, emit_events: bool) -> Vec<Segment> 
         let Some(builder) = builder.as_mut() else {
             continue;
         };
+        if target_id.is_some_and(|id| id != builder.external_id) {
+            continue;
+        }
         let timestamp = line
             .get("timestamp")
             .and_then(Value::as_str)
@@ -369,14 +376,11 @@ fn parse_content(path: &Path, content: &str, emit_events: bool) -> Vec<Segment> 
         }
     }
     if let Some(finished) = builder {
-        segments.push(finished.finish());
+        if target_id.is_none_or(|id| id == finished.external_id) {
+            segments.push(finished.finish());
+        }
     }
-    segments
-}
-
-/// 无 sessionId 的行（早期格式）：以文件内段序生成稳定占位 id，段仍可寻址。
-fn fallback_segment_id(existing: &[Segment]) -> String {
-    format!("{AGENT_ID}#unlabeled-{}", existing.len())
+    Ok(segments)
 }
 
 fn parse_user_line(line: &Value, timestamp: &str, builder: &mut SegmentBuilder) {
@@ -387,7 +391,7 @@ fn parse_user_line(line: &Value, timestamp: &str, builder: &mut SegmentBuilder) 
     match message.get("content") {
         Some(Value::String(text)) => {
             if builder.first_user_text.is_none() {
-                builder.first_user_text = Some(text.clone());
+                builder.first_user_text = Some(truncate_title(text));
             }
             builder.push_event(
                 timestamp,
@@ -404,7 +408,7 @@ fn parse_user_line(line: &Value, timestamp: &str, builder: &mut SegmentBuilder) 
                             continue;
                         }
                         if builder.first_user_text.is_none() {
-                            builder.first_user_text = Some(text.to_string());
+                            builder.first_user_text = Some(truncate_title(text));
                         }
                         builder.push_event(timestamp, || {
                             json!({ "sessionUpdate": "user_message_chunk", "content": { "text": text } })
@@ -558,6 +562,20 @@ mod tests {
         let summaries = ClaudeCodeParser.discover(&fixture_root("clear-rollover"));
         assert_eq!(summaries.len(), 2, "滚动链拆两段");
         assert!(summaries[0].started_at <= summaries[1].started_at);
+    }
+
+    #[test]
+    fn direct_segment_read_preserves_rollover_identity_and_order() {
+        let summaries = ClaudeCodeParser.discover_with_paths(&fixture_root("clear-rollover"));
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].0, summaries[1].0);
+        for (path, summary) in summaries {
+            let record = ClaudeCodeParser
+                .read_file(&path, &summary.external_id)
+                .unwrap();
+            assert_eq!(record.summary, summary);
+            assert_eq!(record.events.len() as u64, summary.event_count);
+        }
     }
 
     #[test]
