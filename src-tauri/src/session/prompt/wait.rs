@@ -48,6 +48,7 @@ pub(crate) async fn send_message<R: tauri::Runtime>(
         mcp_servers,
         cwd: None,
         known_peri_id: peri_id,
+        origin: PromptOrigin::Gui,
     };
     send_prompt_core(state.inner(), &runtime, Some(&window), &state.gateway, &ctx).await
 }
@@ -92,6 +93,7 @@ pub(crate) async fn send_message_streaming<R: tauri::Runtime>(
         mcp_servers,
         cwd: None,
         known_peri_id: peri_id,
+        origin: PromptOrigin::Gui,
     };
     // 终帧/注销由收尾两路（finalize_response → DONE 帧 / publish_prompt_failure →
     // ERROR 帧）经 send_channel_terminal 完成，不绑本函数生命周期。
@@ -186,12 +188,22 @@ pub(super) async fn prepare_prompt_blocks<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Only the internal platform adapter constructs a gateway-origin prompt; this marker
+/// is never deserialized from the GUI command payload.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PromptOrigin {
+    #[default]
+    Gui,
+    Gateway,
+}
+
 /// G2-05：一次 prompt 发送的不可变输入（来源无关：GUI send_message / 平台 ingest 共用）。
 /// 字段 = 原 send_prompt_core 8 个业务参数一对一搬运，零语义变化。
 /// E8 封闭：纯 owned 字段（不持 &AppState 引用）——derive Clone/Default 无冲突；
 /// 构造点 send_message 全部 move 无 clone，ingest 调用点 source 需 clone（回滚仍用）。
 #[derive(Clone, Default)]
 pub(crate) struct PromptContext {
+    pub(crate) origin: PromptOrigin,
     pub(crate) source: String,
     /// GUI owner profile；平台 ingest 没有 UI Profile，保持 None，不做默认猜测。
     pub(crate) profile_id: Option<String>,
@@ -307,11 +319,12 @@ async fn send_prompt_core_impl<R: tauri::Runtime>(
         cwd,
         ..
     } = ctx;
-    // B1：GUI source 不得冒名平台源——is_platform_source（注册适配器 OR 绑定命中）
-    // 且无 binding → 拒绝（防冒名出站投递到 QQ）。平台 ingest 的 qq:* 必带 binding
-    // （绑定命中），不受影响。G4 §3-9（C4）：E14 语义——QQ 适配器未注册时 qq:*
-    // 未绑定源放行（无注册 = 无投递路径，安全等价）。
-    if gateway.is_platform_source(source) && gateway.binding(source).is_none() {
+    // GUI platform names still require a binding. Adapter ingress already passed
+    // the route policy, including the explicit active-agent fallback.
+    if ctx.origin == PromptOrigin::Gui
+        && gateway.is_platform_source(source)
+        && gateway.binding(source).is_none()
+    {
         return Err(PylonError::Protocol(format!(
             "invalid GUI source: {source}"
         )));
