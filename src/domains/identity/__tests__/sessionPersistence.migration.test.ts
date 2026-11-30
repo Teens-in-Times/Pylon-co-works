@@ -21,6 +21,8 @@ import {
   parseSessions,
   loadSessions,
   persistSessions,
+  persistChangedSession,
+  readSessionSnapshot,
   persistSessionsWithUnresolved,
   type OwnerHints,
   type LegacySession,
@@ -378,5 +380,94 @@ describe('ISSUE-01 Session owner schema v2', () => {
       useIdentityStore.getState().removeSession(id)
       expect(useIdentityStore.getState().sessions.some(item => item.id === id)).toBe(false)
     })
+  })
+})
+
+describe('#766 durable session fields and migration', () => {
+  it('retains the legacy copy on quota failure across two launches', () => {
+    const keys = new Map([[LEGACY_SESSION_STORAGE_KEY, serializeSessions([{ ...readySession, pinned: true }])]])
+    const storage = {
+      getItem: (key: string) => keys.get(key) ?? null,
+      setItem: () => { throw new Error('quota') }, removeItem: (key: string) => { keys.delete(key) },
+    }
+    for (let i = 0; i < 2; i++) {
+      expect(loadSessions(storage, PROFILES)).toMatchObject({ kind: 'ready', sessions: [{ pinned: true }] })
+    }
+    expect(keys.has(LEGACY_SESSION_STORAGE_KEY)).toBe(true)
+  })
+
+  it('merges pinned rows into cold reads and ignores stale journals after replacement', () => {
+    const rows = Array.from({ length: 130 }, (_, i) => ({ ...readySession, id: 's' + i }))
+    expect(persistSessions(localStorage, rows)).toBe(true)
+    const before = localStorage.getItem(SESSION_STORAGE_KEY)
+    expect(persistChangedSession(localStorage, rows[64].id, { historyProfileId: 'retired', pinned: true }, () => false)).toBe(true)
+    expect(localStorage.getItem(SESSION_STORAGE_KEY)).toBe(before)
+    const snapshot = parseSessions(readSessionSnapshot(localStorage), PROFILES)
+    expect(snapshot.kind === 'ready' && snapshot.sessions[64]).toMatchObject({ pinned: true, historyProfileId: 'retired' })
+    localStorage.setItem(SESSION_STORAGE_KEY, serializeSessions(rows))
+    expect(JSON.parse(readSessionSnapshot(localStorage)!).sessions[64].pinned).toBeUndefined()
+  })
+  it('patches only the durable fields across two storage views and keeps row order', () => {
+    const disk = new Map<string, string>()
+    const writes: Array<[string, number]> = []
+    const view = () => ({
+      getItem: (key: string) => disk.get(key) ?? null,
+      setItem: (key: string, value: string) => { writes.push([key, value.length]); disk.set(key, value) },
+      removeItem: (key: string) => { disk.delete(key) },
+    })
+    const a = view(), b = view()
+    const rows = Array.from({ length: 4_000 }, (_, i) => ({ ...readySession, id: 's' + i }))
+    const update = (storage: typeof a, i: number, patch: Partial<typeof readySession>) =>
+      persistChangedSession(storage, rows[i].id, patch, () => { throw new Error('stale full write') })
+    expect(persistSessions(a, rows)).toBe(true)
+    expect(persistSessions(b, rows.map((row, i) => i === 0 ? { ...row, name: 'new base' } : row))).toBe(true)
+    writes.length = 0
+    expect(update(b, 1, { name: 'B' })).toBe(true)
+    expect(update(a, 0, { workdir: 'new cwd' })).toBe(true)
+    expect(update(b, 0, { name: 'renamed' })).toBe(true)
+    expect(update(a, 0, { workdir: undefined })).toBe(true)
+    expect(writes).toHaveLength(4)
+    expect(writes.every(([key, bytes]) => key !== SESSION_STORAGE_KEY && bytes < 80)).toBe(true)
+    const saved = JSON.parse(readSessionSnapshot(a)!).sessions
+    expect(saved.map((row: { id: string }) => row.id)).toEqual(rows.map(row => row.id))
+    expect(saved[0]).toMatchObject({ name: 'renamed' })
+    expect(saved[0]).not.toHaveProperty('workdir')
+    expect(saved[1].name).toBe('B')
+    expect(persistSessions(b, [rows[1]])).toBe(true)
+    expect(update(a, 0, { name: 'deleted' })).toBe(false)
+    expect(JSON.parse(readSessionSnapshot(a)!).sessions.map((row: { id: string }) => row.id)).toEqual(['s1'])
+  })
+
+  it('reapplies a row if another window publishes a new generation mid-write', () => {
+    const disk = new Map<string, string>()
+    let interrupt: (() => void) | undefined
+    const view = () => ({
+      getItem: (key: string) => disk.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (interrupt && key.startsWith('pylon-session-row:')) {
+          const run = interrupt
+          interrupt = undefined
+          run()
+        }
+        disk.set(key, value)
+      },
+      removeItem: (key: string) => { disk.delete(key) },
+    })
+    const a = view(), b = view()
+    const rows = Array.from({ length: 128 }, (_, i) => ({ ...readySession, id: 's' + i }))
+    expect(persistSessions(a, rows)).toBe(true)
+    interrupt = () => { expect(persistSessions(b, rows.map(row => ({ ...row, name: 'B' })))).toBe(true) }
+    expect(persistChangedSession(a, 's0', { pinned: true }, () => false)).toBe(true)
+    expect(JSON.parse(readSessionSnapshot(a)!).sessions[0]).toMatchObject({ name: 'B', pinned: true })
+  })
+
+  it('ignores an unrelated broken journal on small snapshots and recovers a valid legacy key', () => {
+    localStorage.setItem(SESSION_STORAGE_KEY, serializeSessions([{ ...readySession, name: 'intact' }]))
+    localStorage.setItem('pylon-session-row-cache:v1', '{invalid')
+    expect(loadSessions(localStorage, PROFILES)).toMatchObject({ kind: 'ready', sessions: [{ name: 'intact' }] })
+    localStorage.setItem(LEGACY_SESSION_STORAGE_KEY, serializeSessions([{ ...readySession, name: 'legacy' }]))
+    localStorage.setItem(SESSION_STORAGE_KEY, '{invalid')
+    localStorage.setItem('pylon-session-row-cache:v1', '{invalid')
+    expect(loadSessions(localStorage, PROFILES)).toMatchObject({ kind: 'ready', sessions: [{ name: 'legacy' }] })
   })
 })

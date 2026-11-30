@@ -1,5 +1,5 @@
 import { CORE_COMMAND_SET_PLUGIN_ID } from '../../contracts/agentCommandSet.ts'
-import { loadSessions, normalizeSessions } from './sessionPersistence'
+import { loadSessions, normalizeSessions, persistChangedSession } from './sessionPersistence'
 import { logError } from '../../contracts/frontendLogSink.ts'
 import { reportRuntimeError, resolveRuntimeErrors } from '../../app/runtimeError.ts'
 import { identityCrossDomain } from '../../app/ports/identityCrossDomainPort'
@@ -98,7 +98,7 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
         const sessions = [...state.sessions, s]
         const ok = persistMergingUnresolved(sessions, state.turns, state.sessionHydration)
         bumpIdentityMutationSeq()
-        queueMicrotask(() => syncToBackend())
+        queueMicrotask(() => syncToBackend(['sessions']))
         return { sessions, lastPersistError: persistFlag(ok, state.lastPersistError) }
       })
       resolveRuntimeErrors({ key: `identity:create-session:${id}` })
@@ -167,7 +167,7 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
       const ok = persistMergingUnresolved(sessions, state.turns, state.sessionHydration)
       set({ sessions, lastPersistError: persistFlag(ok, state.lastPersistError) })
       bumpIdentityMutationSeq()
-      queueMicrotask(() => syncToBackend())
+      queueMicrotask(() => syncToBackend(['sessions']))
       resolveRuntimeErrors({ key: `identity:fork-session:${id}` })
       return id
     },
@@ -190,16 +190,24 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
       ]))
       identityCrossDomain().patchSheetAgentStates(agentStates)
       bumpIdentityMutationSeq()
-      queueMicrotask(() => syncToBackend())
+      queueMicrotask(() => syncToBackend(['sessions']))
       return { sessions, turns, lastPersistError: persistFlag(sessionsOk, state.lastPersistError) }
     }),
     updateSession: (id, partial) => set(s => {
       if (!canMutateIdentityDomain(s.identityPersistence, 'sessions')) return s
       if (s.sessionHydration?.kind === 'corrupt') return s
-      const sessions = s.sessions.map(session => session.id === id ? { ...session, ...partial } : session)
-      const ok = persistMergingUnresolved(sessions, s.turns, s.sessionHydration)
+      const index = s.sessions.findIndex(session => session.id === id)
+      if (index < 0) return s
+      const previous = s.sessions[index]
+      if ((Object.keys(partial) as (keyof Session)[]).every(key => Object.is(previous[key], partial[key]))) return s
+      const row = { ...previous, ...partial }
+      const sessions = s.sessions.slice()
+      sessions[index] = row
+      const sameId = row.id === id
+      const persistAll = () => persistMergingUnresolved(sessions, s.turns, s.sessionHydration)
+      const ok = sameId ? persistChangedSession(localStorage, id, partial, persistAll) : persistAll()
       bumpIdentityMutationSeq()
-      queueMicrotask(() => syncToBackend())
+      queueMicrotask(() => accessor.syncToBackend(['sessions'], sameId ? id : undefined))
       return { sessions, lastPersistError: persistFlag(ok, s.lastPersistError) }
     }),
     updateSessionPluginData: (id, pluginId, plane, patch) => {
@@ -208,11 +216,7 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
       const target = current.sessions.find(session => session.id === id)
       if (!target || current.sessionHydration?.kind === 'corrupt') return false
       const merged = mergePluginNamespace(target.metadata ?? {}, target.context ?? {}, plane, pluginId, patch)
-      const sessions = current.sessions.map(session => session.id === id ? { ...session, ...merged } : session)
-      const ok = persistMergingUnresolved(sessions, current.turns, current.sessionHydration)
-      bumpIdentityMutationSeq()
-      set({ sessions, lastPersistError: persistFlag(ok, current.lastPersistError) })
-      queueMicrotask(() => syncToBackend())
+      get().updateSession(id, merged)
       return true
     },
     ensureTurn: (input) => {
@@ -226,7 +230,7 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
       const ok = persistMergingUnresolved(current.sessions, turns, current.sessionHydration)
       bumpIdentityMutationSeq()
       set({ turns, lastPersistError: persistFlag(ok, current.lastPersistError) })
-      queueMicrotask(() => syncToBackend())
+      queueMicrotask(() => syncToBackend(['sessions']))
       return true
     },
     updateTurnPluginData: (id, pluginId, plane, patch) => {
@@ -239,18 +243,10 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
       const ok = persistMergingUnresolved(current.sessions, turns, current.sessionHydration)
       bumpIdentityMutationSeq()
       set({ turns, lastPersistError: persistFlag(ok, current.lastPersistError) })
-      queueMicrotask(() => syncToBackend())
+      queueMicrotask(() => syncToBackend(['sessions']))
       return true
     },
-    setSessionPeriId: (id, periId) => set(s => {
-      if (!canMutateIdentityDomain(s.identityPersistence, 'sessions')) return s
-      if (s.sessionHydration?.kind === 'corrupt') return s
-      const sessions = s.sessions.map(ss => ss.id === id ? { ...ss, periId } : ss)
-      const ok = persistMergingUnresolved(sessions, s.turns, s.sessionHydration)
-      bumpIdentityMutationSeq()
-      queueMicrotask(() => syncToBackend())
-      return { sessions, lastPersistError: persistFlag(ok, s.lastPersistError) }
-    }),
+    setSessionPeriId: (id, periId) => get().updateSession(id, { periId }),
     resolveSessionOwner: (sessionId, agentId) => {
       // #520 S1-P0-2：owner 恢复事务的校验与提交装配在应用层
       //（app/bootstrap/identitySessionRecoveryWiring），域侧只经端口触发。
@@ -266,7 +262,7 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
           if (envelope) {
             if (currentIdentityMutationSeq() !== startSeq) {
               set(state => ({ identityPersistence: { ...state.identityPersistence, sessions: 'ready' } }))
-              queueMicrotask(() => syncToBackend())
+              queueMicrotask(() => syncToBackend(['sessions']))
               return
             }
             const hints = ownerHintsFromSheetStates()
