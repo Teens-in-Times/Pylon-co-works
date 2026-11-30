@@ -184,15 +184,16 @@ export default function FileTabView(props: FileTabViewProps) {
     if (!currentApi) return
     requestContext = { source: currentTargetKey, generation: requestContext.generation + 1 }
     const token = beginSourceRequest(requestContext, currentTargetKey)
-    const editorNow = currentApi.getDoc()
     fetchText(currentTarget, requestPath).then(loaded => {
       if (!loaded || !isCurrentSourceRequest(requestContext, token) || requestPath !== path()) return
-      if (loaded.text === editorNow) return
+      if (untrack(() => props.apiRef)?.current !== currentApi) return
       // 磁盘内容与上次锚点一致 → 无外部修改：保留未保存编辑，不误报冲突
       if (loaded.text === diskRef) return
-      if (diskRef === editorNow) {
+      const editorNow = currentApi.getDoc()
+      if (diskRef === editorNow || loaded.text === editorNow) {
         // 无用户编辑：刷新显示到磁盘（不产生冲突）
-        currentApi.replaceDoc(loaded.text, { baseline: loaded.text })
+        if (loaded.text === editorNow) currentApi.advanceBaseline(loaded.text)
+        else currentApi.replaceDoc(loaded.text, { baseline: loaded.text })
         diskRef = loaded.text
         untrack(() => props.onTruncated)(loaded.truncated, { totalBytes: loaded.totalBytes })
         untrack(() => props.onContentReady)?.(loaded.text)

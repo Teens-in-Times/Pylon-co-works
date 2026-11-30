@@ -562,18 +562,9 @@ pub fn write_text(
     expected_baseline: Option<&str>,
     force: bool,
 ) -> Result<WorkspaceTextPreview, WorkspaceError> {
+    let (canonical_root, _) = resolve_workspace_path(root, relative)?;
     let relative = normalize_relative(relative)?;
-    let canonical_root = root.canonicalize().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            WorkspaceError::NotFound
-        } else {
-            WorkspaceError::NotReadable
-        }
-    })?;
     let target = canonical_root.join(&relative);
-    if !target.exists() {
-        return Err(WorkspaceError::NotFound);
-    }
     if target.is_dir() {
         return Err(WorkspaceError::NotFile);
     }
@@ -610,10 +601,25 @@ pub fn write_text(
         out.extend_from_slice(content.as_bytes());
         out
     };
+    let total_bytes = out_bytes.len();
+    if total_bytes > MAX_SAVE_BYTES {
+        return Err(WorkspaceError::TooLarge);
+    }
+    if out_bytes.contains(&0) {
+        return Err(WorkspaceError::BinaryFile);
+    }
+    // 下一次基线对应本次写入的完整字节。复用打开文件时的编码判定，
+    // 包括 BOM 和同时能按 UTF-8 解码的 GBK 字节。
+    let (content, encoding) = decode_text(&out_bytes)?;
     write_atomic(&target, &out_bytes)?;
-    // 返回保存后的新 preview：前端以此作为下一次保存的新基线
-    let relative_str = relative.to_string_lossy().into_owned();
-    read_text(root, &relative_str, None)
+    Ok(WorkspaceTextPreview {
+        relative_path: relative.to_string_lossy().replace('\\', "/"),
+        content,
+        bytes_read: total_bytes,
+        total_bytes,
+        truncated: false,
+        encoding: encoding.to_string(),
+    })
 }
 
 // ── workspace_search（后端施工计划书 Phase 1 §3）────────────────────────────
@@ -1280,6 +1286,39 @@ mod tests {
         assert_eq!(preview.relative_path, "src/main.ts");
         let on_disk = fs::read_to_string(root.join("src/main.ts")).unwrap();
         assert_eq!(on_disk, "const a = 2\nconst b = 3\n", "保存必须真实写盘");
+    }
+
+    #[test]
+    fn consecutive_saves_use_the_complete_receipt_up_to_the_editable_limit() {
+        let (_dir, root) = fixture();
+        for size in [DEFAULT_PREVIEW_BYTES + 1, MAX_SAVE_BYTES] {
+            let path = "edited.txt";
+            fs::write(root.join(path), "old").unwrap();
+            let changed = "x".repeat(size);
+            let saved = write_text(&root, path, &changed, Some("old"), false).unwrap();
+            assert_eq!(saved.content, changed);
+            assert_eq!((saved.bytes_read, saved.total_bytes), (size, size));
+            assert!(!saved.truncated);
+            write_text(&root, path, "next", Some(&saved.content), false).unwrap();
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"next");
+        }
+    }
+
+    #[test]
+    fn invalid_or_oversized_encoded_output_leaves_the_file_unchanged() {
+        let (_dir, root) = fixture();
+        let path = "bom.txt";
+        let original = b"\xEF\xBB\xBFold";
+        fs::write(root.join(path), original).unwrap();
+        assert!(matches!(
+            write_text(&root, path, &"x".repeat(MAX_SAVE_BYTES), Some("old"), false),
+            Err(WorkspaceError::TooLarge)
+        ));
+        assert!(matches!(
+            write_text(&root, path, "x\0y", Some("old"), false),
+            Err(WorkspaceError::BinaryFile)
+        ));
+        assert_eq!(fs::read(root.join(path)).unwrap(), original);
     }
 
     #[test]
