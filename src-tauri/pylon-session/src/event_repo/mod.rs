@@ -42,6 +42,7 @@ mod provenance;
 mod redaction;
 mod repo;
 mod row;
+mod search;
 mod service;
 
 pub use draft::{
