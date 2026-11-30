@@ -25,3 +25,4 @@
 - [Codex] #753 全量复验追加：Vitest 项目分类、interfaceModeScenes 与 FileSheetView 集成用例，及搜索片段使用的 messageSearchIndex。
 - [Codex] #766–768，codex/audit-remediation。分区为 identity/备份，工作台/搜索，文件/浏览器/网关；另作仓外全仓内存调查。
 - [Codex] #769 广范围内存审查落地。分区为 ACP 诊断与读取、外部历史、前端插件/Markdown；主线负责集成、性能记录与门禁。
+- [Codex] #770 裁剪完整性复核，event_repo 的 trim 与对应回归/合成实测。
