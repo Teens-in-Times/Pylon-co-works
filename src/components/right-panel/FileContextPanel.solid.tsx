@@ -62,7 +62,7 @@ export default function FileContextPanel(props: { ctx: SheetContext }) {
         openAgentSheet: ({ title, agentId }) => props.ctx.openSheet({ kind: 'agent', title, agentId }),
       })
       if (!opened.ok) {
-        setOpenError(opened.message)
+        if (opened.kind !== 'superseded') setOpenError(opened.message)
         reportRuntimeError('打开文件关联会话', opened.message, undefined, { key: `file-related-session:${sessionId}`, source: 'file.context' })
       }
     } finally { setOpening(false) }

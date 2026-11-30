@@ -89,7 +89,7 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
           },
           openAgentSheet: focus,
         })
-        if (!result.ok) setReturnError(result.message)
+        if (!result.ok && result.kind !== 'superseded') setReturnError(result.message)
       } else if (await activateAgentSheet(agentId, agentName, () => {})) {
         props.ctx.selectSession(null)
         focus()
@@ -120,10 +120,23 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
   const [address, setAddress] = createSignal('')
   const [library, setLibrary] = createSignal<BrowserLibrary>(loadBrowserLibrary())
   const [pageSnapshot, setPageSnapshot] = createSignal<BrowserPageSnapshot | null>(null)
-  // `browser_snapshot` is an expensive cross-process call.  Tool-panel effects
-  // can run more than once (rapid panel changes, or a status replay), so keep
-  // one in-flight request and let concurrent callers share it.
+  let pageGeneration = 0
   let inspectPageInFlight: Promise<void> | null = null
+  const invalidatePage = () => {
+    pageGeneration += 1
+    inspectPageInFlight = null
+    setPageSnapshot(null)
+  }
+  const documentRevision = (state: BrowserSnapshot) =>
+    state.tabs.find(tab => tab.id === state.activeTabId)?.documentRevision
+  const updateSnapshot = (next: BrowserSnapshot) => {
+    const previous = untrack(snapshot)
+    if (previous.activeTabId !== next.activeTabId || previous.url !== next.url ||
+        previous.phase !== next.phase || documentRevision(previous) !== documentRevision(next)) {
+      invalidatePage()
+    }
+    setSnapshot(next)
+  }
   const [downloadUrlInput, setDownloadUrlInput] = createSignal('')
   const [consoleFilter, setConsoleFilter] = createSignal<'all' | ConsoleEntry['level']>('all')
   // 跨域 iframe 的页面自身导航无法被父文档读取；命令导航/刷新时递增 key，
@@ -171,7 +184,7 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
       tabs: next.tabs ?? (next.instanceId ? [{ id: next.instanceId, url: next.url, title: next.title }] : []),
       visible: next.visible ?? isSheetActive(),
     }
-    setSnapshot(normalized)
+    updateSnapshot(normalized)
     if (normalized.phase === 'ready') dispatch({ type: 'started', instanceId: String(normalized.instanceId) })
     else if (normalized.phase === 'idle') dispatch({ type: 'stop' })
     else if (normalized.phase === 'error') dispatch({ type: 'failed', error: normalized.error || '浏览器启动失败' })
@@ -211,7 +224,7 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
     } catch (error) {
       const classified = classifyBrowserStartError(error)
       dispatch({ type: 'failed', error: classified.kind === 'blocked' ? '浏览器 WebView 命令不可用' : classified.message })
-      setSnapshot(previous => ({ ...previous, phase: 'error', error: classified.kind === 'blocked' ? '浏览器 WebView 命令不可用' : classified.message }))
+      updateSnapshot({ ...untrack(snapshot), phase: 'error', error: classified.kind === 'blocked' ? '浏览器 WebView 命令不可用' : classified.message })
       if (classified.kind === 'error') reportRuntimeError('启动浏览器 WebView', error)
     }
   }
@@ -223,6 +236,7 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
     agentPanel.notifyUserActivity()
     try {
       const next = await appClients.browser.navigate(url) as BrowserSnapshot
+      invalidatePage()
       if (browserPreview) setPreviewRevision(revision => revision + 1)
       applySnapshot(next)
     } catch (error) {
@@ -237,6 +251,7 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
     try {
       const bc = appClients.browser
       const next = await (command === 'browser_back' ? bc.back() : command === 'browser_forward' ? bc.forward() : bc.reload()) as BrowserSnapshot
+      invalidatePage()
       if (browserPreview) setPreviewRevision(revision => revision + 1)
       applySnapshot(next)
     } catch (error) {
@@ -279,14 +294,21 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
     if (inFlight) return inFlight
 
     const command = 'browser_snapshot'
+    const generation = pageGeneration
+    const requested = snapshot()
     const request = (async () => {
       logConsole(command, 'info')
       try {
         const result = await appClients.browser.snapshot() as BrowserPageSnapshot
+        if (generation !== pageGeneration ||
+            (result.tabId !== undefined && result.tabId !== requested.activeTabId) ||
+            (result.documentRevision !== undefined && result.documentRevision !== documentRevision(requested)) ||
+            (result.url && requested.url && result.url !== requested.url)) return
         setPageSnapshot(result)
         const detail = typeof result.text === 'string' ? `${result.url ?? ''} · ${result.text.length} chars · ${result.links?.length ?? 0} links` : String(result.url ?? '')
         logConsole(command, 'success', detail)
       } catch (error) {
+        if (generation !== pageGeneration) return
         const message = error instanceof Error ? error.message : String(error)
         logConsole(command, 'error', message)
         reportRuntimeError('读取浏览器页面快照', error)
@@ -350,7 +372,7 @@ export default function BrowserSheetView(props: { sheet: SheetRecord; ctx: Sheet
     syncBounds,
     recordCurrentPage,
     setAddress,
-    setSnapshot,
+    updateSnapshot,
     setPreviewRevision,
     navigateTo,
     tabCommand,

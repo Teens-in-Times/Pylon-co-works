@@ -19,6 +19,7 @@ export interface BrowserSnapshot {
 
 export interface BrowserTabSnapshot {
   id: number
+  documentRevision?: number
   url?: string | null
   title?: string | null
 }
@@ -47,6 +48,7 @@ export interface BrowserPageLink {
 export interface BrowserPageSnapshot {
   runtime?: string
   tabId?: number
+  documentRevision?: number
   url?: string
   title?: string | null
   text?: string

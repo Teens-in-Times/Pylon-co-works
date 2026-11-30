@@ -75,4 +75,49 @@ describe('Browser page snapshot single-flight', () => {
     releaseSnapshot?.({ url: 'https://example.com', text: 'ok', links: [] })
     await waitFor(() => expect(fakeInvoke.calls.filter(call => call.cmd === 'browser_snapshot')).toHaveLength(1))
   })
+
+  it('keeps late snapshots out of another tab and a later load of the same URL', async () => {
+    const url = 'https://example.com/page'
+    const tabs = [
+      { id: 1, title: 'Page A', url, documentRevision: 1 },
+      { id: 2, title: 'Page B', url, documentRevision: 1 },
+    ]
+    const status = (id: number) => ({
+      instanceId: id, activeTabId: id, phase: 'ready', title: tabs[id - 1].title,
+      url, tabs: tabs.map(tab => ({ ...tab })), zoomPercent: 90,
+    })
+    const reads: Array<(value: unknown) => void> = []
+    fakeInvoke.registerMany({
+      browser_status: () => Promise.resolve(status(1)),
+      browser_select_tab: () => Promise.resolve(status(2)),
+      browser_reload: () => {
+        tabs[1].documentRevision++
+        return Promise.resolve(status(2))
+      },
+      browser_snapshot: () => new Promise(resolve => { reads.push(resolve) }),
+      browser_set_bounds: () => Promise.resolve({}),
+      browser_close: () => Promise.resolve({}),
+    })
+    render(() => <BrowserSheetView sheet={sheet} ctx={ctx} />)
+    await screen.findByRole('tab', { name: 'Page A' })
+    fireEvent.click(screen.getByRole('button', { name: '控制台' }))
+    await waitFor(() => expect(reads).toHaveLength(1))
+    fireEvent.click(screen.getByRole('tab', { name: 'Page B' }))
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'Page B' }).getAttribute('aria-selected')).toBe('true'))
+    fireEvent.click(screen.getByRole('button', { name: '刷新快照' }))
+    await waitFor(() => expect(reads).toHaveLength(2))
+    reads[1]({ tabId: 2, documentRevision: 1, url, text: 'current B', links: [] })
+    reads[0]({ tabId: 1, documentRevision: 1, url, text: 'stale A', links: [] })
+    await waitFor(() => expect(screen.getAllByText(/9 chars/).length).toBeGreaterThan(0))
+    fireEvent.click(screen.getByRole('button', { name: 'Agent' }))
+    const build = () => {
+      fireEvent.click(screen.getByRole('button', { name: '生成上下文' }))
+      return (screen.getByRole('textbox', { name: '问 AI 消息草稿' }) as HTMLTextAreaElement).value
+    }
+    expect(build()).toContain('current B')
+    expect(build()).not.toContain('stale A')
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(fakeInvoke.calls.some(call => call.cmd === 'browser_reload')).toBe(true))
+    await waitFor(() => expect(build()).not.toContain('current B'))
+  })
 })

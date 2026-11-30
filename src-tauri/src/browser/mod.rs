@@ -83,6 +83,7 @@ impl BrowserPhase {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BrowserTabSnapshot {
     pub(crate) id: u64,
+    pub(crate) document_revision: u64,
     pub(crate) url: Option<String>,
     pub(crate) title: Option<String>,
 }
@@ -158,6 +159,7 @@ struct BrowserInner {
 
 struct BrowserTab {
     id: u64,
+    document_revision: u64,
     url: Option<String>,
     title: Option<String>,
     webview: tauri::Webview,
@@ -219,6 +221,7 @@ impl BrowserManager {
                 .iter()
                 .map(|tab| BrowserTabSnapshot {
                     id: tab.id,
+                    document_revision: tab.document_revision,
                     url: tab.url.clone(),
                     title: tab.title.clone(),
                 })
@@ -350,15 +353,17 @@ impl BrowserManager {
         })
         .on_page_load(move |webview, payload| {
             let url = payload.url().to_string();
+            let Some(revision) = page_this.note_page_load(tab_id, url, None) else {
+                return;
+            };
             let _ = webview.eval_with_callback("document.title", {
                 let this = page_this.clone();
-                let url = url.clone();
+                let url = payload.url().to_string();
                 move |title| {
                     let title = title.trim_matches('"').trim().to_string();
-                    this.note_page_load(tab_id, url.clone(), Some(title));
+                    this.note_page_load(tab_id, url.clone(), Some((revision, title)));
                 }
             });
-            page_this.note_page_load(tab_id, url, None);
         });
 
         // 子 WebView 必须与宿主主 WebView 共用同一套 WebView2 环境参数：不带这串就
@@ -417,6 +422,7 @@ impl BrowserManager {
         }
         inner.tabs.push(BrowserTab {
             id: tab_id,
+            document_revision: 0,
             url: Some(initial_url.to_string()),
             title: None,
             webview,
@@ -430,28 +436,36 @@ impl BrowserManager {
         Ok(snapshot)
     }
 
-    pub(crate) fn note_page_load(&self, tab_id: u64, url: String, title: Option<String>) {
-        let mut inner = match self.inner.lock() {
-            Ok(inner) => inner,
-            Err(_) => return,
-        };
-        {
-            let Some(tab) = inner.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
-                return;
-            };
-            tab.url = Some(url);
-            if let Some(title) = title {
+    fn note_page_load(
+        &self,
+        tab_id: u64,
+        url: String,
+        title: Option<(u64, String)>,
+    ) -> Option<u64> {
+        let mut inner = self.inner.lock().ok()?;
+        let revision = {
+            let tab = inner.tabs.iter_mut().find(|tab| tab.id == tab_id)?;
+            if let Some((expected_revision, title)) = title {
+                if tab.document_revision != expected_revision {
+                    return None;
+                }
                 if !title.is_empty() {
                     tab.title = Some(title);
                 }
+            } else {
+                tab.document_revision += 1;
+                tab.url = Some(url);
+                tab.title = None;
             }
-        }
+            tab.document_revision
+        };
         if let Some(app) = inner.app.as_ref() {
             let tab = inner.tabs.iter().find(|tab| tab.id == tab_id);
             let _ = app.emit(
                 crate::event_names::BROWSER_PAGE,
                 serde_json::json!({
                     "tabId": tab_id,
+                    "documentRevision": revision,
                     "active": inner.active_tab_id == Some(tab_id),
                     "url": tab.and_then(|tab| tab.url.clone()),
                     "title": tab.and_then(|tab| tab.title.clone()),
@@ -464,6 +478,7 @@ impl BrowserManager {
                 hook(tab_id);
             }
         }
+        Some(revision)
     }
 
     pub(crate) fn navigate(&self, url: &str) -> Result<BrowserSnapshot, String> {
@@ -530,7 +545,13 @@ impl BrowserManager {
     /// 读取当前活动页面的有限、脱敏快照，作为 Agent 浏览器接口的观察面。
     /// 不导出 cookie/localStorage；只返回地址、标题、正文前 20k 字符和前 100 个链接。
     pub(crate) async fn page_snapshot(&self) -> Result<Value, String> {
-        self.eval_json(
+        let (tab_id, revision) = {
+            let inner = self.inner.lock().map_err(|error| error.to_string())?;
+            let tab = Self::webview_for(&inner, None)?;
+            (tab.id, tab.document_revision)
+        };
+        let mut page = self.eval_json_on(
+            Some(tab_id),
             r#"(() => JSON.stringify({
               url: window.location.href,
               title: document.title || null,
@@ -547,7 +568,10 @@ impl BrowserManager {
               scrollY: window.scrollY,
             }))()"#,
         )
-        .await
+        .await?;
+        page["tabId"] = Value::from(tab_id);
+        page["documentRevision"] = Value::from(revision);
+        Ok(page)
     }
 
     /// Trigger a download only after an explicit caller action.  The host validates
