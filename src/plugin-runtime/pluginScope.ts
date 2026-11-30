@@ -32,9 +32,19 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+// A plugin may keep the returned unsubscribe after calling it. Clear its
+// captured cleanup so this handle then retains neither the listener nor its target.
+function releaseOnce(cleanup: (() => void) | undefined): () => void {
+  return () => {
+    if (!cleanup) return
+    cleanup()
+    cleanup = undefined
+  }
+}
+
 export class PluginScope {
   readonly ownerKey: string
-  private resources: PluginResourceRecord[] = []
+  private resources = new Map<string, PluginResourceRecord>()
   private closing = false
   private disposed = false
   private resourceSequence = 0
@@ -50,21 +60,41 @@ export class PluginScope {
   }
 
   get size(): number {
-    return this.resources.length
+    return this.resources.size
   }
 
   add<T extends PluginResourceDisposable>(resource: T, metadata: PluginResourceMetadata = {}): T {
+    this.register(normalizeDisposable(resource), metadata)
+    return resource
+  }
+
+  private register(dispose: PluginResourceRecord['dispose'], metadata: PluginResourceMetadata): string {
     this.assertOpen()
-    const resourceId = metadata.resourceId ?? `${this.ownerKey}:resource-${++this.resourceSequence}`
-    if (this.resources.some(record => record.resourceId === resourceId)) {
+    let resourceId = metadata.resourceId
+    if (resourceId === undefined) {
+      do { resourceId = `${this.ownerKey}:resource-${++this.resourceSequence}` }
+      while (this.resources.has(resourceId))
+    }
+    if (this.resources.has(resourceId)) {
       throw new Error(`PluginScope resourceId 重复：${resourceId}`)
     }
-    this.resources.push({
-      resourceId,
-      label: metadata.label,
-      dispose: normalizeDisposable(resource),
+    this.resources.set(resourceId, { resourceId, label: metadata.label, dispose })
+    return resourceId
+  }
+
+  trackUnsubscribe(unsubscribe: () => void, metadata: PluginResourceMetadata = {}): () => void {
+    const remove = releaseOnce(() => {
+      unsubscribe()
+      this.resources.delete(resourceId)
     })
-    return resource
+    let resourceId: string
+    try {
+      resourceId = this.register(remove, metadata)
+    } catch (error) {
+      unsubscribe()
+      throw error
+    }
+    return remove
   }
 
   listen(
@@ -75,20 +105,28 @@ export class PluginScope {
   ): () => void {
     this.assertOpen()
     target.addEventListener(type, listener, options)
-    let removed = false
-    const remove = () => {
-      if (removed) return
-      removed = true
-      target.removeEventListener(type, listener, options)
-    }
-    this.add(remove, { label: `event:${type}` })
-    return remove
+    return this.trackUnsubscribe(() => target.removeEventListener(type, listener, options), { label: `event:${type}` })
   }
 
   setTimeout(handler: TimerHandler, timeout?: number, ...args: unknown[]): ReturnType<typeof setTimeout> {
     this.assertOpen()
-    const handle = globalThis.setTimeout(handler, timeout, ...args)
-    this.add(() => globalThis.clearTimeout(handle), { label: 'timeout' })
+    let cleanupTimer: ReturnType<typeof globalThis.setTimeout> | undefined
+    const forget = () => this.resources.delete(resourceId)
+    // Keep native string/TrustedScript handling and CSP checks in the host.
+    const callback = typeof handler === 'function'
+      ? function (this: unknown, ...values: unknown[]) {
+          forget()
+          return Reflect.apply(handler, this, values)
+        }
+      : handler
+    const handle = globalThis.setTimeout(callback, timeout, ...args)
+    const resourceId = this.register(() => {
+      globalThis.clearTimeout(handle)
+      if (cleanupTimer !== undefined) globalThis.clearTimeout(cleanupTimer)
+    }, { label: 'timeout' })
+    if (typeof handler !== 'function') {
+      cleanupTimer = globalThis.setTimeout(forget, timeout)
+    }
     // DOM lib 返回 number、node 类型环境（vite 的 @types/node peer）返回 Timeout：
     // 桥接两种,避免 TS2322 在 fresh install（CI）与本地（无 node 类型）之间摇摆。
     return handle as unknown as ReturnType<typeof setTimeout>
@@ -133,10 +171,11 @@ export class PluginScope {
   private async performDispose(): Promise<PluginScopeDisposeResult> {
     let disposed = 0
     const errors: PluginCleanupError[] = []
-    for (const record of [...this.resources].reverse()) {
+    for (const record of [...this.resources.values()].reverse()) {
+      if (!this.resources.has(record.resourceId)) continue
       try {
         await record.dispose()
-        this.resources = this.resources.filter(item => item.resourceId !== record.resourceId)
+        this.resources.delete(record.resourceId)
         disposed += 1
       } catch (error) {
         errors.push(Object.freeze({
@@ -145,10 +184,10 @@ export class PluginScope {
         }))
       }
     }
-    this.disposed = this.resources.length === 0
+    this.disposed = this.resources.size === 0
     return Object.freeze({
       disposed,
-      remaining: this.resources.length,
+      remaining: this.resources.size,
       errors: Object.freeze(errors),
     })
   }

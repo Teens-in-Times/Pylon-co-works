@@ -71,6 +71,14 @@ describe('plugin setting option contributions', () => {
     const oldOwner = createPluginIdentity('plugin.theme', 'old')
     const scope = new PluginScope(oldOwner.key)
     const api = createPluginSettingsApi(pages, store, oldOwner, scope, undefined, registry)
+    let notifications = 0
+    const unsubscribe = api.subscribe(() => { notifications++ })
+    api.setValue('subscription-probe', true)
+    expect(notifications).toBe(1)
+    unsubscribe()
+    expect(scope.size).toBe(0)
+    api.setValue('subscription-probe', false)
+    expect(notifications).toBe(1)
     api.registerOptions({ id: 'plugin.theme.mode', target: 'theme.msgStyle', upsert: [{ value: 'cards', label: 'Old cards' }] })
     expect(registry.getSnapshot().entries).toHaveLength(1)
 
