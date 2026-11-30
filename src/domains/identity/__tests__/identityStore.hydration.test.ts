@@ -83,6 +83,34 @@ describe('identity hydration（Tauri 后端读回）', () => {
     })
   })
 
+  it('uses the authority after a committed delete without overwriting a second window', async () => {
+    const rows = [
+      { id: 'removed', agentId: 'agent', source: 'local:removed', profileId: 'p', name: 'one' },
+      { id: 'kept', agentId: 'agent', source: 'local:kept', profileId: 'p', name: 'stale' },
+    ]
+    let disk = { version: 3, revision: 1, payload: { version: 3, sessions: rows } }
+    fakeInvoke.register('user_data_load', () => structuredClone(disk))
+    fakeInvoke.register('user_data_save', args => {
+      expect(args.expectedRevision).toBe(disk.revision)
+      const payload = args.payload as { replaceSession: typeof rows[number] }
+      disk = { ...disk, revision: disk.revision + 1, payload: { ...disk.payload, sessions: [payload.replaceSession] } }
+      return { revision: disk.revision }
+    })
+    await useIdentityStore.getState().hydrateSessions()
+    // B renamed the survivor, then A's SQLite deletion removed the target in its transaction.
+    disk = { ...disk, revision: 3, payload: { version: 3, sessions: [{ ...rows[1], name: 'window B' }] } }
+    await useIdentityStore.getState().reconcileDeletedSession('removed')
+    await flushIdentityBackend()
+    expect(fakeInvoke.calls.filter(call => call.cmd === 'user_data_save')).toEqual([])
+    expect(disk.payload.sessions[0].name).toBe('window B')
+    expect(useIdentityStore.getState().sessions.map(row => row.name)).toEqual(['window B'])
+    expect(JSON.parse(localStorage.getItem(SESSION_STORAGE_KEY)!).sessions[0].name).toBe('window B')
+    useIdentityStore.getState().updateSession('kept', { pinned: true })
+    await flushIdentityBackend()
+    expect(disk.revision).toBe(4)
+    expect(disk.payload.sessions[0]).toMatchObject({ name: 'window B', pinned: true })
+  })
+
   it('后端有数据 → profiles/sessions 读回应用（后端为权威源）', async () => {
     fakeInvoke.register('user_data_load', onceThunks(
       () => backendProfiles('p1', 'P1'),

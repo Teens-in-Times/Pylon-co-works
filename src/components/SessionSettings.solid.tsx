@@ -5,7 +5,7 @@ import { Portal } from 'solid-js/web'
 import { createZustandSignal } from '../infrastructure/state/solidStoreBridge.ts'
 import { appClients } from '../app/appClients.ts'
 import { LucideIcon } from './LucideIcon.solid.tsx'
-import { useIdentityStore, refreshSessionsBackend } from '../domains/identity/identityStore'
+import { useIdentityStore } from '../domains/identity/identityStore'
 import { reportRuntimeError } from '../app/runtimeError'
 import { removeSessionTransaction, sessionDurableOwnerKey } from '../application/transactions/removeSessionTransaction'
 import { runSessionNotificationHook } from '../application/transactions/sessionHookTransactions'
@@ -84,14 +84,6 @@ export default function SessionSettings(props: SessionSettingsProps) {
       findSession: id => useIdentityStore.getState().sessions.find(s => s.id === id),
       // DEL-03（§5.13 本地优先）：OwnerKey = [profileId, agentId, localSessionId]（与 eventSchema 同纪律）
       deleteSessionLocal: s => sessionClient.deleteUserSessionLocal({ sessionId: s.id, ownerKey: sessionDurableOwnerKey(s) }),
-      refreshSessionsBackend,
-      // tombstone 成功后立即封住在途 canonical 写；revision 刷新可能仍在等待。
-      markSessionDeleting: id => {
-        const target = useIdentityStore.getState().sessions.find(item => item.id === id)
-        if (target) {
-          getCanonicalEventFeed().discard(sessionDurableOwnerKey(target))
-        }
-      },
       // DEL-04（§5.13）删除终态：丢弃 canonical 未落盘事件（不复活；messages 表已停写）
       markSessionDeleted: id => {
         const target = useIdentityStore.getState().sessions.find(item => item.id === id)
@@ -107,7 +99,7 @@ export default function SessionSettings(props: SessionSettingsProps) {
         : Promise.resolve(),
       // DEL-03 终态化：deleting → deleted（best effort）
       finalizeSessionDelete: s => sessionClient.finalizeUserSessionDelete({ sessionId: s.id, ownerKey: sessionDurableOwnerKey(s) }),
-      removeSession: id => useIdentityStore.getState().removeSession(id),
+      removeSession: id => useIdentityStore.getState().reconcileDeletedSession(id),
       clearMessages: id => clearMessageStorage(id, localStorage),
       reportError: (action, error) => reportRuntimeError(action, error),
       // API 1.3 生命周期通知:closing→deleting→deleted→closed(观察语义)。

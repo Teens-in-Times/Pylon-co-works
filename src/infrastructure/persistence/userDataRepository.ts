@@ -89,7 +89,7 @@ export interface ProfileDeleteResult {
 /** 用户数据持久化 client（load/save/deleteProfile）。 */
 export interface UserDataRepository {
   /** 读取 key 对应 envelope；无数据返回 null（顺带推进 revision baseline）。 */
-  load(key: UserDataKey): Promise<UserDataEnvelope | null>
+  load(key: UserDataKey, accept?: (envelope: UserDataEnvelope | null) => void): Promise<UserDataEnvelope | null>
   /** 保存 envelope（自描述含 version）；返回最新 revision。 */
   save(key: UserDataKey, envelope: Record<string, unknown>, changedSession?: { id: string }): Promise<number>
   /** I14-W7：后端原子删除 Profile（fallback/重绑定/activeProfileId 单事务）。 */
@@ -183,11 +183,14 @@ export function tauriUserDataRepository(): UserDataRepository {
   }
 
   return {
-    load(key) {
+    load(key, accept) {
       const queue = queues[key]
       queue.tail = null
       const run = queue.chain.then(async () => {
         const envelope = await loadImpl(key)
+        // A reconciler applies the snapshot before releasing queued writes to its new
+        // revision. If the view changed during the read it can reject the stale result.
+        accept?.(envelope)
         queue.baseline = envelope?.revision ?? 0
         queue.retry = null
         queue.lastError = null

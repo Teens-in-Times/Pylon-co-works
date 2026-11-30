@@ -803,10 +803,14 @@ impl UserDataStore {
             .and_then(|v| v.as_array_mut())
             .ok_or_else(|| as_corrupt(UserDataKey::Sessions, "缺少 sessions 数组"))?;
         let before = arr.len();
-        arr.retain(|session| {
-            session.get("id").and_then(serde_json::Value::as_str) != Some(session_id)
-        });
-        if arr.len() == before {
+        arr.retain(|session| session.get("id").and_then(text_of) != Some(session_id));
+        let mut removed = arr.len() != before;
+        if let Some(turns) = sessions.get_mut("turns").and_then(|v| v.as_array_mut()) {
+            let count = turns.len();
+            turns.retain(|turn| turn.get("sessionId").and_then(text_of) != Some(session_id));
+            removed |= turns.len() != count;
+        }
+        if !removed {
             return Err(UserDataError::NotFound(format!(
                 "session 不存在: {session_id}"
             )));
@@ -1429,6 +1433,27 @@ mod tests {
             .filter_map(|s| s["id"].as_str())
             .collect();
         assert_eq!(ids, vec!["s2"], "s1 已从 envelope 移除");
+    }
+
+    #[test]
+    fn delete_session_keeps_other_writers_rows_and_removes_only_the_owned_turns() {
+        let store = UserDataStore::open_in_memory().unwrap();
+        let key = UserDataKey::Sessions;
+        let latest = serde_json::json!({
+            "version": 3, "sessions": [{"id":" s1 "},{"id":"s2","name":"other window"}],
+            "turns": [{"id":"t1","sessionId":" s1 "},{"id":"t2","sessionId":"s2"}]
+        });
+        store.save(key, latest.clone(), None).unwrap();
+        assert_eq!(store.delete_session("s1").unwrap(), 2);
+        let saved = store.load(key).unwrap().unwrap();
+        assert_eq!(
+            saved.payload["sessions"],
+            serde_json::json!([latest["sessions"][1]])
+        );
+        assert_eq!(
+            saved.payload["turns"],
+            serde_json::json!([latest["turns"][1]])
+        );
     }
 
     #[test]

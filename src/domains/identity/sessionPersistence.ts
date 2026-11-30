@@ -246,7 +246,6 @@ export function parseSessions(raw: string | null, profiles: PersistedProfile[], 
 // a row write read the current generation without parsing or serializing the base.
 const snapshotPrefix = '{"snapshotId":"'
 const rowPrefix = 'pylon-session-row:v1:'
-const legacyJournalKey = 'pylon-session-row-cache:v1'
 const journalThreshold = 128
 const localGeneration = new WeakMap<StorageLike, { generation: string; rowIds?: Set<string> }>()
 
@@ -285,20 +284,13 @@ export function readSessionSnapshot(storage: SnapshotStorage): string | null {
   const raw = storage.getItem(SESSION_STORAGE_KEY)
   if (!raw) return raw
   const generation = generationOf(raw)
-  const oldJournal = storage.getItem(legacyJournalKey)
-  if (!generation && !oldJournal) return raw
+  if (!generation) return raw
   const prefix = rowPrefix + generation + ':'
-  const keys = generation ? storedKeys(storage)?.filter(key => key.startsWith(prefix)) : undefined
+  const keys = storedKeys(storage)?.filter(key => key.startsWith(prefix))
   if (keys?.length === 0) return raw
   const envelope = JSON.parse(raw)
   if (!envelope?.snapshotId || !Array.isArray(envelope.sessions)) return raw
 
-  if (!generation) {
-    const journal = JSON.parse(oldJournal!)
-    if (envelope.snapshotId !== journal?.snapshotId || !Array.isArray(journal.rows)) return raw
-    const replaced = new Map<string, Session>(journal.rows.map((row: Session) => [row.id, row]))
-    return JSON.stringify({ ...envelope, sessions: envelope.sessions.map((row: Session) => replaced.get(row.id) ?? row) })
-  }
   const changes = new Map<string, Record<string, unknown>>()
   for (const key of keys ?? envelope.sessions.map((row: Session) => rowKey(generation, row.id))) {
     const edits = storage.getItem(key)
@@ -327,7 +319,6 @@ function persistSnapshot(storage: StorageLike, sessions: Array<PersistedSession 
     if (snapshotId) localGeneration.set(storage, { generation: snapshotId })
     else localGeneration.delete(storage)
     for (const key of obsolete) storage.removeItem(key)
-    if (storage.getItem(legacyJournalKey) !== null) storage.removeItem(legacyJournalKey)
     return true
   } catch {
     return false

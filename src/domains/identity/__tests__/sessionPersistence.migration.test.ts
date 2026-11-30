@@ -438,6 +438,15 @@ describe('#766 durable session fields and migration', () => {
     expect(JSON.parse(readSessionSnapshot(a)!).sessions.map((row: { id: string }) => row.id)).toEqual(['s1'])
   })
 
+  it('deletes from the latest browser mirror after a second window renamed the survivor', async () => {
+    const rows = [{ ...readySession, id: 'gone' }, { ...readySession, id: 'kept', name: 'old' }]
+    useIdentityStore.setState({ profiles: PROFILES, sessions: rows, turns: [], sessionHydration: { kind: 'ready' } })
+    expect(persistSessions(localStorage, [rows[0], { ...rows[1], name: 'from window B' }])).toBe(true)
+    await useIdentityStore.getState().reconcileDeletedSession('gone')
+    expect(useIdentityStore.getState().sessions.map(row => row.name)).toEqual(['from window B'])
+    expect(JSON.parse(readSessionSnapshot(localStorage)!).sessions[0].name).toBe('from window B')
+  })
+
   it('reapplies a row if another window publishes a new generation mid-write', () => {
     const disk = new Map<string, string>()
     let interrupt: (() => void) | undefined

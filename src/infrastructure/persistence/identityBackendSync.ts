@@ -119,6 +119,5 @@ export function createIdentityBackendSync(host: IdentityBackendSyncHost, contrac
       await Promise.resolve()
       await userDataRepository?.flush()
     },
-    refreshSessionsBackend: async () => { await userDataRepository?.load('sessions') },
   }
 }

@@ -1,5 +1,5 @@
 import { CORE_COMMAND_SET_PLUGIN_ID } from '../../contracts/agentCommandSet.ts'
-import { loadSessions, normalizeSessions, persistChangedSession } from './sessionPersistence'
+import { loadSessions, normalizeSessions, parseSessions, persistChangedSession, readSessionSnapshot, type SessionHydrationResult } from './sessionPersistence'
 import { logError } from '../../contracts/frontendLogSink.ts'
 import { reportRuntimeError, resolveRuntimeErrors } from '../../app/runtimeError.ts'
 import { identityCrossDomain } from '../../app/ports/identityCrossDomainPort'
@@ -24,12 +24,46 @@ import { bumpIdentityMutationSeq, currentIdentityMutationSeq, ownerHintsFromShee
  * 创建/分叉/删除/更新、插件数据命名空间写、owner 恢复事务、两个 hydrate 路径。
  */
 export function createSessionActions(accessor: IdentityStoreAccessor): Pick<IdentityStoreState,
-  'addSession' | 'forkSession' | 'removeSession' | 'updateSession' | 'updateSessionPluginData'
+  'addSession' | 'forkSession' | 'removeSession' | 'reconcileDeletedSession' | 'updateSession' | 'updateSessionPluginData'
   | 'ensureTurn' | 'updateTurnPluginData' | 'setSessionPeriId' | 'resolveSessionOwner'
   | 'hydrateSessions' | 'hydrateSessionsLocal'
 > {
   const { get, set } = accessor
   const syncToBackend = (domains?: Array<'profiles' | 'sessions'>) => accessor.syncToBackend(domains)
+
+  const removeSession = (id: string, snapshot?: Exclude<SessionHydrationResult, { kind: 'corrupt' }>, revision?: number) => set(state => {
+    if (!snapshot && (!canMutateIdentityDomain(state.identityPersistence, 'sessions') || state.sessionHydration?.kind === 'corrupt')) return state
+    const removed = state.sessions.find(session => session.id === id)
+    const sessions = (snapshot?.sessions ?? state.sessions).filter(session => session.id !== id)
+    const turns = (snapshot ? snapshot.turns ?? [] : state.turns).filter(turn => turn.sessionId !== id)
+    const sessionHydration: SessionHydrationState | null = snapshot?.kind === 'needs-owner-resolution'
+      ? { kind: snapshot.kind, unresolved: snapshot.unresolved.filter(row => row.id !== id) }
+      : snapshot ? { kind: 'ready' } : state.sessionHydration
+    const sessionsOk = persistMergingUnresolved(sessions, turns, sessionHydration)
+    if (revision !== undefined) updateIdentityCacheMeta('sessions', sessionsOk ? 'clean' : 'stale', revision)
+    const patch = {
+      sessions, turns, sessionHydration,
+      lastPersistError: sessionsOk && state.identityPersistence.profiles === 'degraded-readonly'
+        ? state.lastPersistError : persistFlag(sessionsOk, state.lastPersistError),
+      ...(revision === undefined ? {} : {
+        sessionsHydrated: true, identityPersistence: { ...state.identityPersistence, sessions: 'ready' as const },
+      }),
+    }
+    if (removed || snapshot) bumpIdentityMutationSeq()
+    if (!removed) return patch
+    // 联动：清 runtime（live stats/modes/config/generating）、sheet 状态与会话级 UI 状态
+    // I01-W2：按 AgentContext（agentId+source）清理，同名 source 其他 Agent 的会话不受影响
+    identityCrossDomain().clearSessionSource({ agentId: removed.agentId, source: removed.source })
+    // #520 S2-P1-2：会话级 UI 注册表条目回收经跨域端口（原 chat/sessionUiState 直连已退役）
+    identityCrossDomain().clearSessionUiState(id)
+    const agentStates = Object.fromEntries(Object.entries(identityCrossDomain().sheetAgentStates()).map(([agentId, sheetState]) => [
+      agentId,
+      sheetState.activeSessionId === id ? { ...sheetState, activeSessionId: undefined } : sheetState,
+    ]))
+    identityCrossDomain().patchSheetAgentStates(agentStates)
+    if (!snapshot) queueMicrotask(() => syncToBackend(['sessions']))
+    return patch
+  })
 
   return {
     addSession: (name, agentId, cwd) => {
@@ -171,28 +205,38 @@ export function createSessionActions(accessor: IdentityStoreAccessor): Pick<Iden
       resolveRuntimeErrors({ key: `identity:fork-session:${id}` })
       return id
     },
-    removeSession: (id) => set(state => {
-      if (!canMutateIdentityDomain(state.identityPersistence, 'sessions')) return state
-      if (state.sessionHydration?.kind === 'corrupt') return state
-      const removed = state.sessions.find(session => session.id === id)
-      const sessions = state.sessions.filter(session => session.id !== id)
-      const turns = state.turns.filter(turn => turn.sessionId !== id)
-      const sessionsOk = persistMergingUnresolved(sessions, turns, state.sessionHydration)
-      if (!removed) return { sessions, turns, lastPersistError: persistFlag(sessionsOk, state.lastPersistError) }
-      // 联动：清 runtime（live stats/modes/config/generating）、sheet 状态与会话级 UI 状态
-      // I01-W2：按 AgentContext（agentId+source）清理，同名 source 其他 Agent 的会话不受影响
-      identityCrossDomain().clearSessionSource({ agentId: removed.agentId, source: removed.source })
-      // #520 S2-P1-2：会话级 UI 注册表条目回收经跨域端口（原 chat/sessionUiState 直连已退役）
-      identityCrossDomain().clearSessionUiState(id)
-      const agentStates = Object.fromEntries(Object.entries(identityCrossDomain().sheetAgentStates()).map(([agentId, sheetState]) => [
-        agentId,
-        sheetState.activeSessionId === id ? { ...sheetState, activeSessionId: undefined } : sheetState,
-      ]))
-      identityCrossDomain().patchSheetAgentStates(agentStates)
-      bumpIdentityMutationSeq()
-      queueMicrotask(() => syncToBackend(['sessions']))
-      return { sessions, turns, lastPersistError: persistFlag(sessionsOk, state.lastPersistError) }
-    }),
+    removeSession,
+    reconcileDeletedSession: async id => {
+      const repo = identityBackendSync().userDataRepository
+      if (!repo) {
+        const raw = readSessionSnapshot(localStorage)
+        if (raw === null) return removeSession(id)
+        const result = parseSessions(raw, get().profiles, ownerHintsFromSheetStates())
+        if (result.kind === 'corrupt') throw new Error(result.message)
+        removeSession(id, result)
+        return
+      }
+      const changed = new Error('读取删除后的会话时发生了新的修改')
+      for (let attempt = 0; attempt < 2; attempt++) {
+        // Let store actions enqueue their pending writes before placing the read barrier.
+        await Promise.resolve()
+        const before = currentIdentityMutationSeq()
+        try {
+          await repo.load('sessions', envelope => {
+            if (currentIdentityMutationSeq() !== before) throw changed
+            const result = normalizeSessions(envelope?.payload ?? [], get().profiles, ownerHintsFromSheetStates())
+            if (result.kind === 'corrupt') throw new Error(result.message)
+            if (result.sessions.some(row => row.id === id) || (result.kind === 'needs-owner-resolution' && result.unresolved.some(row => row.id === id))) {
+              throw new Error('数据库中仍有该会话，请刷新后重试')
+            }
+            removeSession(id, result, envelope?.revision ?? 0)
+          })
+          return
+        } catch (error) {
+          if (error !== changed || attempt === 1) throw error
+        }
+      }
+    },
     updateSession: (id, partial) => set(s => {
       if (!canMutateIdentityDomain(s.identityPersistence, 'sessions')) return s
       if (s.sessionHydration?.kind === 'corrupt') return s

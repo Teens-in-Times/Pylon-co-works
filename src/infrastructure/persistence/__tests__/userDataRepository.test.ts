@@ -51,6 +51,23 @@ function sessionsEnvelope(id: string, agentId: string) {
 }
 
 describe('tauriUserDataRepository', () => {
+  it('keeps the previous CAS fence when the view rejects a deletion refresh', async () => {
+    const repo = tauriUserDataRepository()
+    let revision = 1
+    fakeInvoke.register('user_data_load', () => ({ version: 2, revision, payload: sessionsEnvelope('s1', 'agent') }))
+    fakeInvoke.register('user_data_save', args => {
+      if (args.expectedRevision !== revision) throw { code: 'user_data_revision_conflict', message: 'changed' }
+      return { revision: ++revision }
+    })
+    await repo.load('sessions')
+    revision = 3
+    const refresh = repo.load('sessions', () => { throw new Error('stale view') })
+    const save = repo.save('sessions', sessionsEnvelope('old', 'agent'))
+    await expect(refresh).rejects.toThrow('stale view')
+    await expect(save).rejects.toMatchObject({ code: 'user_data_revision_conflict' })
+    expect(revision).toBe(3)
+  })
+
   it('flush 等待在飞/排队写落定（关闭前 flush 语义）', async () => {
     let releaseLoad!: () => void
     const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve })

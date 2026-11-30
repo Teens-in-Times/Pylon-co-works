@@ -40,6 +40,7 @@ export interface IdentityStoreState {
   /** D5：从恢复失败的会话显式创建独立本地分叉；原 Session/remote binding 保持不变。 */
   forkSession: (id: string) => string
   removeSession: (id: string) => void
+  reconcileDeletedSession: (id: string) => Promise<void>
   updateSession: (id: string, partial: Partial<Session>) => void
   updateSessionPluginData: (id: string, pluginId: string, plane: PluginDataPlane, patch: Record<string, unknown>) => boolean
   ensureTurn: (turn: Pick<Turn, 'id' | 'sessionId' | 'startedAt'> & Partial<Pick<Turn, 'endedAt'>>) => boolean

@@ -22,8 +22,6 @@ export interface IdentityBackendSyncPort {
   syncIdentityToBackend(domains?: Array<'profiles' | 'sessions'>, changedSessionId?: string): void
   /** 等待全部写穿链落定（关闭前 flush / 测试收敛）。 */
   flushIdentityBackend(): Promise<void>
-  /** 删除会话等外部后端事务完成后，刷新 sessions revision baseline。 */
-  refreshSessionsBackend(): Promise<void>
 }
 
 /** browser 基线：无后端、全部 no-op（与 browser 模式装配实现行为一致）。 */
@@ -31,7 +29,6 @@ const browserBaseline: IdentityBackendSyncPort = {
   userDataRepository: null,
   syncIdentityToBackend: () => {},
   flushIdentityBackend: async () => {},
-  refreshSessionsBackend: async () => {},
 }
 
 let port: IdentityBackendSyncPort = browserBaseline

@@ -50,8 +50,7 @@ describe('removeSessionTransaction（DEL-03 本地优先）', () => {
     let releaseRefresh!: () => void
     let signalRefreshStarted!: () => void
     const refreshStarted = new Promise<void>(resolve => { signalRefreshStarted = resolve })
-    deps.markSessionDeleting = id => { calls.push(`markDeleting:${id}`) }
-    deps.refreshSessionsBackend = async () => {
+    deps.removeSession = async () => {
       calls.push('refresh:start')
       signalRefreshStarted()
       await new Promise<void>(resolve => { releaseRefresh = resolve })
@@ -60,9 +59,17 @@ describe('removeSessionTransaction（DEL-03 本地优先）', () => {
     const transaction = removeSessionTransaction('s1', deps)
     // 让删除事务运行到 refresh await，确认即时闸门已先执行。
     await refreshStarted
-    expect(calls.slice(0, 3)).toEqual(['delete:s1@peri', 'markDeleting:s1', 'refresh:start'])
+    expect(calls.slice(0, 3)).toEqual(['delete:s1@peri', 'markDeleted:s1', 'refresh:start'])
     releaseRefresh()
     await expect(transaction).resolves.toEqual({ ok: true, value: 's1' })
+  })
+
+  it('finishes remote cleanup when the committed deletion cannot be refreshed', async () => {
+    const { deps, calls } = createDeps({ removeSession: async () => { throw new Error('read failed') } })
+    const result = await removeSessionTransaction('s1', deps)
+    expect(result).toMatchObject({ ok: false, kind: 'mismatch' })
+    expect(calls).toContain('finalize:s1@local:x')
+    expect(deps.reportError).toHaveBeenCalledWith('读取删除后的会话列表', expect.any(Error))
   })
 
   it('本地删除失败：不 remove/clear，不 close/finalize（本地会话保留可重试），返回 transport', async () => {
