@@ -320,7 +320,13 @@ impl AcpWireHub {
 
     /// Ordered immutable records for serialization without copying payload trees.
     pub fn shared_snapshot(&self) -> Vec<Arc<WireRecord>> {
-        let handles = self.records.lock().unwrap().iter().cloned().collect();
+        let handles = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         order_snapshot(handles)
     }
 
