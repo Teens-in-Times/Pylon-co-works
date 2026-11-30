@@ -73,4 +73,21 @@ describe('#204 graft 基座字符预算', () => {
     const model = await getMarkdownRenderModel(after)
     expect(peekMarkdownRenderModel(after) === model).toBe(true)
   })
+
+  it('renders an overweight stable tree without retaining it or evicting a small hot tree', async () => {
+    const dense = '**x** y '.repeat(12_000)
+    const plain = 'x'.repeat(dense.length)
+    const hot = await getMarkdownRenderModel(plain)
+    const rendered = await getMarkdownRenderModel(dense)
+    expect(rendered.children.length).toBeGreaterThan(0)
+    expect(peekMarkdownRenderModel(dense)).toBeUndefined()
+    expect(peekMarkdownRenderModel(plain)).toBe(hot)
+  })
+
+  it('evicts older dense trees whose combined nodes exceed the stable cache budget', async () => {
+    const keys = Array.from({ length: 24 }, (_, i) => `${i} ${'**x** y '.repeat(512)}`)
+    for (const key of keys) await getMarkdownRenderModel(key)
+    expect(peekMarkdownRenderModel(keys[0])).toBeUndefined()
+    expect(peekMarkdownRenderModel(keys.at(-1)!)).toBeDefined()
+  })
 })
