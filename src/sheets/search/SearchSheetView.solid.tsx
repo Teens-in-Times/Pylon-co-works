@@ -53,39 +53,41 @@ export default function SearchSheetView(props: SearchSheetViewProps) {
   const [retry, setRetry] = createSignal(0)
   const sessions = createZustandSignal(useIdentityStore, state => state.sessions)
   const sessionsById = createMemo(() => new Map(sessions().map(session => [session.id, session])))
-  // I14-W4：request generation——旧响应不覆盖新 query
-  let generation = 0
+  const searchDelayMs = 150
   let inputElement: HTMLInputElement | undefined
 
   createEffect(() => {
     const sheetId = props.sheet.id
     const needle = query().trim()
     retry()
-    const currentGeneration = ++generation
-    onCleanup(() => { generation++ })
+
     if (!needle) { setResults([]); setTruncated(false); setLoading(false); setSearchError(null); return }
     setResults([])
     setTruncated(false)
     setLoading(true)
     setSearchError(null)
-    searchAllMessages(needle)
-      .then(({ results: found, truncated: cut }) => {
-        if (generation !== currentGeneration) return
+    const request = new AbortController()
+    const search = async () => {
+      try {
+        const { results: found, truncated: cut } = await searchAllMessages(needle, request.signal)
+        if (request.signal.aborted) return
         setResults(found)
         setTruncated(cut)
-        setLoading(false)
         resolveRuntimeErrors({ key: `search:${sheetId}:${needle}` })
-      })
-      .catch(error => {
-        if (generation !== currentGeneration) return
-        setLoading(false)
+      } catch (error) {
+        if (request.signal.aborted) return
         setSearchError(error instanceof Error ? error.message : String(error))
         reportRuntimeError('搜索会话消息', error, undefined, {
           key: `search:${sheetId}:${needle}`,
           scope: { kind: 'sheet', id: sheetId },
           source: 'search.sheet',
         })
-      })
+      } finally {
+        if (!request.signal.aborted) setLoading(false)
+      }
+    }
+    const timer = setTimeout(() => { void search() }, searchDelayMs)
+    onCleanup(() => { clearTimeout(timer); request.abort() })
   })
 
   const openResult = async (result: SearchHitUi) => {
@@ -110,6 +112,7 @@ export default function SearchSheetView(props: SearchSheetViewProps) {
       },
     )
     if (!opened.ok) {
+      if (opened.kind === 'superseded') return
       // 切换失败保持原页面（不 selectSession 不开 sheet），仅可见提示
       reportRuntimeError('打开会话', opened.message, undefined, {
         key: `search-open:${props.sheet.id}:${session.id}`,
@@ -159,7 +162,7 @@ export default function SearchSheetView(props: SearchSheetViewProps) {
             )}</For>
           </ul>
         </Show>
-        <Show when={query().trim() && results().length === 0 && !searchError() && !loading()}>
+        <Show when={query().trim() && results().length === 0 && !truncated() && !searchError() && !loading()}>
           <div class={EMPTY} role="status">
             <div class={EMPTY_MARK}><LucideIcon name="Search" size={22} /></div>
             <strong class={EMPTY_STRONG}>没有匹配结果</strong>

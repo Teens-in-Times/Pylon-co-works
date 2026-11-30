@@ -72,6 +72,16 @@ describe('openOwnedSessionTransaction', () => {
     if (!result.ok) expect(result.kind).toBe('mismatch')
   })
 
+  it('a newer session navigation supersedes an older pending request, even when no new switch is needed', async () => {
+    let release!: () => void
+    const d = deps({ switchAgent: () => new Promise(resolve => { release = () => resolve(okResult()) }) })
+    const older = openOwnedSessionTransaction({ targetId: 's-b' }, d)
+    expect((await openOwnedSessionTransaction({ targetId: 's-a' }, d)).ok).toBe(true)
+    release()
+    expect(await older).toMatchObject({ ok: false, kind: 'superseded' })
+    expect(vi.mocked(d.selectSession).mock.calls).toEqual([['s-a']])
+  })
+
   it('owner 无法确定（存档无归属且无本地行）→ blocked，不静默归 active Agent', async () => {
     const d = deps()
     const result = await openOwnedSessionTransaction({ source: 'local:ghost', periId: 'peri-ghost', title: '旧存档' }, d)

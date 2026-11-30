@@ -207,15 +207,17 @@ export async function loadCanonicalEventsIncremental(
 
 /** Bound each IPC response and skip hits already represented by the same
  * compact successor row, including hits beyond the current batch. */
-export async function loadCanonicalSearchRows(ownerKey: string, sequences: readonly number[]): Promise<CanonicalEventRow[]> {
+export async function loadCanonicalSearchRows(ownerKey: string, sequences: readonly number[], signal?: AbortSignal): Promise<CanonicalEventRow[]> {
   const sorted = [...new Set(sequences)].sort((left, right) => left - right)
   const rows = new Map<number, CanonicalEventRow>()
   let offset = 0
   while (offset < sorted.length) {
+    signal?.throwIfAborted()
     const batch = sorted.slice(offset, offset + 8)
     const result = await invoke<CanonicalEventRow[]>('evt_search_rows', {
       ownerKey, sequences: batch, capTypedPayload: typedPayloadCapEnabled(),
     }).catch(rejectCanonicalEventRepositoryError)
+    signal?.throwIfAborted()
     for (const row of result) rows.set(row.sequence, normalizeCanonicalEventRow(row))
     offset += batch.length
     const last = result.at(-1)

@@ -13,15 +13,10 @@ function stringifySearchValue(value: unknown): string {
   }
 }
 
-export function searchValuesMatchQuery(values: readonly unknown[], query: string): boolean {
+export function createSearchValuesMatcher(query: string): (values: readonly unknown[]) => boolean {
   const normalizedQuery = query.trim().toLocaleLowerCase()
-  if (!normalizedQuery) return true
-  return values
-    .map(stringifySearchValue)
-    .filter(Boolean)
-    .join('\n')
-    .toLocaleLowerCase()
-    .includes(normalizedQuery)
+  return values => !normalizedQuery || values.map(stringifySearchValue).filter(Boolean)
+    .join('\n').toLocaleLowerCase().includes(normalizedQuery)
 }
 
 /** Original spelling for search excerpts; tool renderers contribute searchable fields here. */

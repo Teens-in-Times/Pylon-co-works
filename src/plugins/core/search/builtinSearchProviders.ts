@@ -12,11 +12,11 @@ function createBuiltinSearchProvider(kind: 'tauri' | 'browser'): SearchProvider 
   return {
     providerId: pluginId,
     mode: kind,
-    search: async query => {
+    search: async (query, signal) => {
       const { searchAllMessagesSnapshot, searchAllMessagesTauri } = await import('../../../domains/search/searchService.ts')
       const result = kind === 'tauri'
-        ? await searchAllMessagesTauri(query)
-        : await searchAllMessagesSnapshot(query)
+        ? await searchAllMessagesTauri(query, signal)
+        : await searchAllMessagesSnapshot(query, signal)
       return { results: result.results, truncated: result.truncated }
     },
   }

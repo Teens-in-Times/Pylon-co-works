@@ -14,5 +14,5 @@ export type SearchProviderMode = 'tauri' | 'browser' | 'all'
 export interface SearchProvider {
   readonly providerId: string
   readonly mode: SearchProviderMode
-  search(query: string): Promise<{ results: readonly unknown[]; truncated: boolean }>
+  search(query: string, signal?: AbortSignal): Promise<{ results: readonly unknown[]; truncated: boolean }>
 }

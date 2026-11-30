@@ -18,6 +18,7 @@ describe('search request ownership', () => {
     render(() => <SearchSheetView sheet={sheet} ctx={ctx} />)
     fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'hello' } })
     expect(screen.getByText('搜索中…')).toBeTruthy()
+    await vi.waitFor(() => expect(searchAllMessages).toHaveBeenCalledTimes(1))
     expect(screen.queryByText('没有匹配结果')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '清除查询' }))
     resolve({ results: [{ sessionId: 'old', messageId: 'old', snippet: 'stale result' }], truncated: true })
@@ -25,6 +26,22 @@ describe('search request ownership', () => {
     expect(screen.queryByText('stale result')).toBeNull()
     expect(screen.queryByText(/搜索范围已达上限/)).toBeNull()
     expect(screen.getByText('搜索本地会话消息')).toBeTruthy()
+  })
+
+  it('combines rapid input, cancels obsolete work and distinguishes a partial empty result', async () => {
+    vi.mocked(searchAllMessages).mockResolvedValue({ results: [], truncated: true })
+    const view = render(() => <SearchSheetView sheet={sheet} ctx={ctx} />)
+    for (const value of ['n', 'ne', 'needle']) fireEvent.input(screen.getByRole('searchbox'), { target: { value } })
+    await screen.findByText(/搜索范围已达上限/)
+    expect(searchAllMessages).toHaveBeenCalledTimes(1)
+    const [query, signal] = vi.mocked(searchAllMessages).mock.calls[0]!
+    expect(query).toBe('needle')
+    expect(screen.queryByText('没有匹配结果')).toBeNull()
+    fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'next' } })
+    expect(signal?.aborted).toBe(true)
+    view.unmount()
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(searchAllMessages).toHaveBeenCalledTimes(1)
   })
 
   it('a failed query has a retry that renders the new result', async () => {

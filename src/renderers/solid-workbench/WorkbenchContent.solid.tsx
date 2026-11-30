@@ -6,7 +6,6 @@ import { prepareMessagesOf } from '../../domains/chat/messagePipeline.ts'
 import type { Message } from '../../domains/chat/messageTypes.ts'
 import type { MessageListItem } from '../../domains/workbench/messageListPort.ts'
 import { reuseMessageListItems } from '../../domains/workbench/messageListPort.ts'
-import type { WorkbenchMessage } from '../../domains/workbench/workbenchProjector.ts'
 import { createToolConnectorLayoutPort } from '../../domains/workbench/toolConnectorLayoutPort.ts'
 import { buildLegacyToolConnectorEdges, buildCanonicalToolConnectorEdges, mergeToolConnectorEdges } from './toolConnectorProjection.ts'
 import { PlainMessageList } from './chat/PlainMessageList.solid.tsx'
@@ -71,22 +70,9 @@ export function WorkbenchContent(props: WorkbenchContentProps) {
     connectorPort.destroy()
   })
   const document = () => snapshot().document
-  // P52 D5：transient 流字段已死（D3 后无生产写入者）——canonical running 行
-  // 是唯一流式显示；此前的 transient 兜底 memo 与 appendTransient 注入随之退役。
-  // #441-A：canonical 数组引用未变时直接复用上次结果（tool/usage 等事件的
-  // 发布不改 messages 引用，`reduceTool` 只换 activities/timeline）。安全性前提与
-  // `prepareMessagesOf` 同：快照冻结数组 + COW 纪律。
-  // #487：legacy 快照 messages 面（含预览宿主 tool 行合并）退役——document.messages
-  // 是唯一消息所有者，与生产/预览/回放同构。
-  let lastViewCanonical: readonly WorkbenchMessage[] | undefined
-  let lastView: readonly Message[] = []
-  const viewMessages = createMemo<readonly Message[]>(() => {
-    const canonical = document()?.messages ?? []
-    if (lastViewCanonical === canonical) return lastView
-    lastViewCanonical = canonical
-    lastView = canonical.map(toSolidMessage)
-    return lastView
-  })
+  const canonicalMessages = createMemo(() => document()?.messages)
+  const activities = createMemo(() => document()?.activities)
+  const viewMessages = createMemo<readonly Message[]>(() => canonicalMessages()?.map(toSolidMessage) ?? [])
   const renderMessages = createMemo(() => prepareMessagesOf(viewMessages()))
   const searchMatches = createMemo(() => {
     if (!searchQuery().trim()) return []
@@ -108,12 +94,12 @@ export function WorkbenchContent(props: WorkbenchContentProps) {
     lastItems = next
     return next
   })
-  const activityPlacement = createMemo(() => selectActivityTimelinePlacement(
-    document(),
-  ))
+  const activityPlacement = createMemo(() => selectActivityTimelinePlacement({
+    messages: canonicalMessages() ?? [], activities: activities() ?? [],
+  }))
   const connectorEdges = createMemo<readonly SolidToolConnectorEdge[]>(() => mergeToolConnectorEdges(
     buildLegacyToolConnectorEdges(descriptors(), appearance()),
-    buildCanonicalToolConnectorEdges(activityPlacement(), document(), props.context),
+    buildCanonicalToolConnectorEdges(activityPlacement(), { activities: activities() ?? [] }, props.context),
   ))
 
   createEffect(() => messageListPort()?.setItems(items()))

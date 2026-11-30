@@ -31,7 +31,7 @@ function resourceFromPart(part: ContentPart, sequence: number): WorkspaceResourc
   }
 }
 
-export function collectWorkspaceResources(document: WorkbenchDocument | undefined): readonly WorkspaceResource[] {
+export function collectWorkspaceResources(document: Pick<WorkbenchDocument, 'messages' | 'activities'> | undefined): readonly WorkspaceResource[] {
   if (!document) return []
   const resources = new Map<string, WorkspaceResource>()
   const collect = (parts: unknown, sequence: number) => {

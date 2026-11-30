@@ -24,7 +24,7 @@ export function selectActivities(document: WorkbenchDocument): readonly Workbenc
 }
 
 /** C09：按 identity parent edge 派生稳定展示顺序；journal/document 本身保持原序。 */
-export function selectActivityDisplayOrder(document: WorkbenchDocument): readonly WorkbenchActivityNode[] {
+export function selectActivityDisplayOrder(document: Pick<WorkbenchDocument, 'activities'>): readonly WorkbenchActivityNode[] {
   const nodes = document.activities
   if (nodes.length < 2) return nodes
   const byId = new Map(nodes.map(node => [node.id, node]))

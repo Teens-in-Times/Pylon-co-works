@@ -42,6 +42,39 @@ describe('CanonicalEventCursor', () => {
     expect(list).toHaveBeenCalledWith(OWNER_KEY, 4, 2)
   })
 
+  it.each([
+    ['forget', 0, []],
+    ['seed-ahead', 10, []],
+    ['seed-mid-range', 4, [4]],
+  ] as const)('rechecks owner and water mark after a pending journal read: %s', async (action, expected, published) => {
+    let release!: (page: { events: CanonicalEventRow[]; nextBeforeSequence: null }) => void
+    const list = vi.fn(() => new Promise<{ events: CanonicalEventRow[]; nextBeforeSequence: null }>(resolve => { release = resolve }))
+    const cursor = new CanonicalEventCursor({ list })
+    cursor.seed(OWNER_KEY, 1)
+    const applied: number[] = []
+    const pending = cursor.accept(event(4), row => { applied.push(row.sequence) })
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
+    if (action === 'forget') cursor.forget(OWNER_KEY)
+    else cursor.seed(OWNER_KEY, action === 'seed-ahead' ? 10 : 3)
+    release({ events: [event(2), event(3), event(4)], nextBeforeSequence: null })
+    expect(await pending).toBe(action !== 'forget')
+    expect(applied).toEqual(published)
+    expect(cursor.cursor(OWNER_KEY)).toBe(expected)
+  })
+
+  it('a discarded async consumer cannot overwrite the replacement owner cursor', async () => {
+    const cursor = new CanonicalEventCursor({ list: vi.fn() })
+    let release!: () => void
+    const consuming = vi.fn(() => new Promise<void>(done => { release = done }))
+    const old = cursor.accept(event(1), consuming)
+    await vi.waitFor(() => expect(consuming).toHaveBeenCalledTimes(1))
+    cursor.forget(OWNER_KEY)
+    cursor.seed(OWNER_KEY, 8)
+    release()
+    expect(await old).toBe(false)
+    expect(cursor.cursor(OWNER_KEY)).toBe(8)
+  })
+
   it('does not advance past an incomplete journal range', async () => {
     const cursor = new CanonicalEventCursor({
       list: vi.fn().mockResolvedValue({ events: [event(3)], nextBeforeSequence: 3 }),

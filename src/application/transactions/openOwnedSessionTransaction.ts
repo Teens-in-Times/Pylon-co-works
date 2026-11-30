@@ -18,7 +18,7 @@ import { useIdentityStore } from '../../domains/identity/identityStore'
 import { useRuntimeStore } from '../../domains/runtime/runtimeStore'
 import { reportRuntimeError, resolveRuntimeErrors } from '../../app/runtimeError'
 import { createAgentClient } from '../../infrastructure/acp/agentClient'
-import { switchAgentTransaction } from './switchAgentTransaction'
+import { hasPendingAgentSwitch, isCurrentAgentIntent, selectAgentIntent, supersededNavigation, switchAgentTransaction } from './switchAgentTransaction'
 import type { TransactionResult } from './transactionResult'
 import { resumePersistedSessionTransaction } from './resumePersistedSessionTransaction'
 import { ARCHIVED_OWNER_CONFLICT_MESSAGE, resolveArchivedSessionOwner } from './archiveOwnerResolver'
@@ -93,6 +93,8 @@ export interface OpenOwnedSessionInput {
   ownerAgentId?: string
 }
 
+let latestSessionNavigation = 0
+
 export async function openOwnedSessionTransaction(
   input: OpenOwnedSessionInput,
   deps: OpenOwnedSessionDeps,
@@ -125,8 +127,11 @@ export async function openOwnedSessionTransaction(
   if (!target) return { ok: false, kind: 'validation', message: '会话创建失败' }
 
   // owner 与当前 active 不同 → 先切 owner；失败保持原页面（判别结果非抛异常——CR-001）
-  if (ownerAgentId !== deps.activeAgent) {
+  const navigation = ++latestSessionNavigation
+  const intent = selectAgentIntent(ownerAgentId)
+  if (ownerAgentId !== deps.activeAgent || hasPendingAgentSwitch()) {
     const switchResult = await deps.switchAgent(ownerAgentId)
+    if (navigation !== latestSessionNavigation || !isCurrentAgentIntent(intent)) return supersededNavigation
     if (!switchResult.ok) {
       return { ok: false, kind: 'transport', message: `切换 Agent 失败：${switchResult.message}`, cause: switchResult.cause }
     }

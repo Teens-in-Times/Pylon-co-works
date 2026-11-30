@@ -9,6 +9,7 @@
  */
 import { IS_TAURI } from '../../infrastructure/tauri/env.ts'
 import { useIdentityStore, type Session } from '../identity/identityStore.ts'
+import { sessionHistoryProfileId } from '../session/owner.ts'
 import { getMessageSearchSource } from '../chat/messageSearchIndex.ts'
 import { toCanonicalOwnerKey } from '../events/eventSchema.ts'
 import { projectMessagesFromCanonical } from '../events/messageProjection.ts'
@@ -29,15 +30,17 @@ export const BACKEND_SEARCH_LIMIT = 50
 export type SearchHitUi = SnapshotSearchResult & { agentId?: string; snippet: string }
 
 /** Tauri 模式：命中行两阶段搜索（内置实现，core.search.tauri 包装）。 */
-export async function searchAllMessagesTauri(query: string): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
+export async function searchAllMessagesTauri(query: string, signal?: AbortSignal): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
+  signal?.throwIfAborted()
   const needle = query.trim()
   if (!needle) return { results: [], truncated: false }
   const sessions = useIdentityStore.getState().sessions
   const repository = tauriCanonicalEventRepository()
-  const hits: CanonicalEventSearchHit[] = await repository.searchHits(needle, BACKEND_SEARCH_LIMIT)
+  const hits: CanonicalEventSearchHit[] = await repository.searchHits(needle, BACKEND_SEARCH_LIMIT + 1)
+  signal?.throwIfAborted()
   if (hits.length === 0) return { results: [], truncated: false }
   const sequencesByOwner = new Map<string, number[]>()
-  for (const hit of hits) {
+  for (const hit of hits.slice(0, BACKEND_SEARCH_LIMIT)) {
     const ownerKey = toCanonicalOwnerKey(hit)
     const sequences = sequencesByOwner.get(ownerKey)
     if (sequences) sequences.push(hit.sequence)
@@ -46,7 +49,7 @@ export async function searchAllMessagesTauri(query: string): Promise<{ results: 
   const sessionByOwner = new Map<string, Session>()
   for (const session of sessions) {
     const key = toCanonicalOwnerKey({
-      profileId: session.profileId, agentId: session.agentId, localSessionId: session.source,
+      profileId: sessionHistoryProfileId(session), agentId: session.agentId, localSessionId: session.source,
     })
     if (sequencesByOwner.has(key)) sessionByOwner.set(key, session)
   }
@@ -55,7 +58,8 @@ export async function searchAllMessagesTauri(query: string): Promise<{ results: 
   for (const [ownerKey, sequences] of sequencesByOwner) {
     const session = sessionByOwner.get(ownerKey)
     if (!session) continue
-    const rows = await loadCanonicalSearchRows(ownerKey, sequences)
+    const rows = await loadCanonicalSearchRows(ownerKey, sequences, signal)
+    signal?.throwIfAborted()
     const messages = projectMessagesFromCanonical(rows)
     for (const message of messages) {
       const snippet = snippetFor(getMessageSearchSource(message))
@@ -74,11 +78,12 @@ export async function searchAllMessagesTauri(query: string): Promise<{ results: 
       }
     }
   }
-  return { results, truncated: false }
+  return { results, truncated: hits.length > BACKEND_SEARCH_LIMIT }
 }
 
 /** browser 模式：本地快照扫描（内置实现，core.search.snapshot 包装）。 */
-export async function searchAllMessagesSnapshot(query: string): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
+export async function searchAllMessagesSnapshot(query: string, signal?: AbortSignal): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
+  signal?.throwIfAborted()
   const needle = query.trim()
   if (!needle) return { results: [], truncated: false }
   const { results, truncated } = snapshotSearch(localStorage, needle, collectSnapshotKeys())
@@ -86,20 +91,22 @@ export async function searchAllMessagesSnapshot(query: string): Promise<{ result
 }
 
 /** 无插件回退：按运行时环境选择内置实现。 */
-export async function searchAllMessagesBuiltin(query: string): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
-  return IS_TAURI ? searchAllMessagesTauri(query) : searchAllMessagesSnapshot(query)
+export async function searchAllMessagesBuiltin(query: string, signal?: AbortSignal): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
+  return IS_TAURI ? searchAllMessagesTauri(query, signal) : searchAllMessagesSnapshot(query, signal)
 }
 
 /**
  * 跨会话搜索（统一入口）。旧响应不覆盖新 query 由调用方（SearchSheetView）用
  * request generation 保证。
  */
-export async function searchAllMessages(query: string): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
+export async function searchAllMessages(query: string, signal?: AbortSignal): Promise<{ results: SearchHitUi[]; truncated: boolean }> {
+  signal?.throwIfAborted()
   const providers = getPluginServiceRegistry().list<SearchProvider>('search')
   const mode = IS_TAURI ? 'tauri' : 'browser'
   const provider = providers.find(candidate => candidate.mode === mode)
     ?? providers.find(candidate => candidate.mode === 'all')
-  if (!provider) return searchAllMessagesBuiltin(query)
-  const result = await provider.search(query)
+  if (!provider) return searchAllMessagesBuiltin(query, signal)
+  const result = await provider.search(query, signal)
+  signal?.throwIfAborted()
   return { results: result.results as SearchHitUi[], truncated: result.truncated }
 }
