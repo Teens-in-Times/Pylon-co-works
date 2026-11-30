@@ -251,6 +251,53 @@ fn v17_queue_backfill_preserves_history_and_tracks_only_unfinished_units() {
 }
 
 #[test]
+fn v18_recovers_only_unique_retired_history_owners() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    super::migrations::connect(&mut conn).unwrap();
+    let sessions = serde_json::json!({"version":3,"sessions": [
+        {"id":"one","agentId":"a","source":"local:one","profileId":"live"},
+        {"id":"two","agentId":"a","source":"local:two","profileId":"live"},
+        {"id":"dup","agentId":"a","source":"qq:g","profileId":"live"}]});
+    conn.execute(
+        "INSERT INTO user_data VALUES ('sessions',3,7,?1,0)",
+        [sessions.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO user_data VALUES ('profiles',1,4,?1,0)",
+        [r#"{"version":1,"profiles":[{"id":"live"}]}"#],
+    )
+    .unwrap();
+    for (source, profile) in [
+        ("local:one", "retired"),
+        ("local:two", "older"),
+        ("local:two", "retired"),
+        ("qq:g", "retired"),
+    ] {
+        let owner = serde_json::json!([profile, "a", source]).to_string();
+        conn.execute("INSERT INTO canonical_events(owner_key,sequence,client_generation,occurred_at,received_at,event_type,payload_version,raw_payload,created_at)
+            VALUES(?1,1,0,'t','t','user.message',1,'{}',0)", [owner]).unwrap();
+    }
+    // Historical raw imports can contain a BLOB or ill-formed TEXT owner. Neither can identify a JS session.
+    conn.execute_batch("INSERT INTO canonical_events(owner_key,sequence,client_generation,occurred_at,received_at,event_type,payload_version,raw_payload,created_at)
+        VALUES (X'FF',1,0,'t','t','user.message',1,'{}',0), (cast(X'FF' as text),1,0,'t','t','user.message',1,'{}',0)").unwrap();
+    conn.pragma_update(None, "user_version", 18).unwrap();
+    super::migrations::connect(&mut conn).unwrap();
+    let (revision, raw): (i64, String) = conn
+        .query_row(
+            "SELECT revision,payload FROM user_data WHERE key='sessions'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(revision, 8);
+    let after: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(after["sessions"][0]["historyProfileId"], "retired");
+    assert_eq!(after["sessions"][1], sessions["sessions"][1]);
+    assert_eq!(after["sessions"][2], sessions["sessions"][2]);
+}
+
+#[test]
 fn migrate_idempotent_across_reopen() {
     let path = unique_temp_db_path();
     {

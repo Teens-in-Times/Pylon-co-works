@@ -71,7 +71,8 @@ export function parseProfileEnvelope(raw: string | null, defaults: PersistedProf
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object') return { profiles: defaults, activeProfileId: defaults[0]?.id || '' }
-    const envelope = parsed as { profiles?: unknown; activeProfileId?: unknown }
+    const envelope = Array.isArray(parsed) ? { profiles: parsed, activeProfileId: undefined }
+      : parsed as { profiles?: unknown; activeProfileId?: unknown }
     const seen = new Set<string>()
     const valid: PersistedProfile[] = []
     if (Array.isArray(envelope.profiles)) {

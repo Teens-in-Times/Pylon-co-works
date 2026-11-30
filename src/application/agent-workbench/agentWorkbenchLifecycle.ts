@@ -13,6 +13,7 @@
  *
  * 框架无关：宿主 AgentRendererSuiteWorkbench 以 bind 效应驱动。
  */
+import { sessionHistoryOwner } from '../../domains/session/owner.ts'
 import { appClients } from '../../app/appClients.ts'
 import { IS_TAURI, isBrowserMockRuntime } from '../../infrastructure/tauri/env.ts'
 import { useIdentityStore, type Session } from '../../domains/identity/identityStore.ts'
@@ -129,7 +130,7 @@ export class AgentWorkbenchLifecycle {
       return { kind: 'placeholder-read' }
     }
     const context = sessionContext(session)
-    const ownerKey = toCanonicalOwnerKey({ profileId: session.profileId, agentId: session.agentId, localSessionId: session.source })
+    const ownerKey = toCanonicalOwnerKey(sessionHistoryOwner(session))
     const isCurrent = options.isCurrent ?? (() => true)
 
     // session.created：旧 session.start 经兼容桥执行；v2 原生 Hook 同步收到稳定新 phase。
@@ -244,7 +245,7 @@ export class AgentWorkbenchLifecycle {
       source: session.source,
       ownerKey,
       cached,
-      load: () => sessionClient.loadPersistedSession({ owner: { profileId: session.profileId, agentId: session.agentId, localSessionId: session.source }, periId: session.periId, cwd: session.workdir || undefined, workspaceId: session.workspaceId || undefined }),
+      load: () => sessionClient.loadPersistedSession({ owner: sessionHistoryOwner(session), periId: session.periId, cwd: session.workdir || undefined, workspaceId: session.workspaceId || undefined }),
       // #81 L1：占位行可用时增量补读差量（省掉第二次全量 loadAll）；无占位基线
       // （首屏读取失败等）保持全量读。
       loadCanonical: () => placeholderRows

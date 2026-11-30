@@ -9,7 +9,7 @@
  */
 import { IS_TAURI } from '../../infrastructure/tauri/env.ts'
 import { useIdentityStore, type Session } from '../identity/identityStore.ts'
-import { sessionHistoryProfileId } from '../session/owner.ts'
+import { sessionHistoryOwner } from '../session/owner.ts'
 import { getMessageSearchSource } from '../chat/messageSearchIndex.ts'
 import { toCanonicalOwnerKey } from '../events/eventSchema.ts'
 import { projectMessagesFromCanonical } from '../events/messageProjection.ts'
@@ -48,9 +48,7 @@ export async function searchAllMessagesTauri(query: string, signal?: AbortSignal
   }
   const sessionByOwner = new Map<string, Session>()
   for (const session of sessions) {
-    const key = toCanonicalOwnerKey({
-      profileId: sessionHistoryProfileId(session), agentId: session.agentId, localSessionId: session.source,
-    })
+    const key = toCanonicalOwnerKey(sessionHistoryOwner(session))
     if (sequencesByOwner.has(key)) sessionByOwner.set(key, session)
   }
   const results: SearchHitUi[] = []

@@ -24,6 +24,11 @@ function session(overrides: Partial<Session> = {}): Session {
 }
 
 describe('buildSendMessagePayload commandSet 注入（M2）', () => {
+  it('更换显示 Profile 后仍向原 history owner 续写', () => {
+    const payload = buildSendMessagePayload({ session: session({ historyProfileId: 'retired' }), content: 'next', persona: 'new persona', attachments: [] })
+    expect(payload).toMatchObject({ profileId: 'retired', agentId: 'peri', source: 'local:s1' })
+  })
+
   it('缺省命令集（旧数据）注入 core 命令清单，不覆盖空用户提示词语义', () => {
     const payload = buildSendMessagePayload({
       session: session(),

@@ -9,7 +9,7 @@
  * （权威源）；导入预检对 profiles/sessions 值做结构校验（损坏拒绝、legacy 形状兼容）。
  */
 import { PROFILE_STORAGE_KEY } from '../domains/identity/profilePersistence'
-import { SESSION_STORAGE_KEY } from '../domains/identity/sessionPersistence'
+import { readSessionSnapshot, SESSION_STORAGE_KEY } from '../domains/identity/sessionPersistence'
 import { RETENTION_STORAGE_KEY } from '../domains/overview/retentionPolicy.ts'
 import { isRetentionPolicyValid, type RetentionPolicy } from '../domains/overview/retentionPolicy.ts'
 
@@ -41,19 +41,39 @@ interface StorageLike {
   setItem(key: string, value: string): void
 }
 
-export function buildExportPayload(storage: StorageLike): string {
-  const data: Record<string, string> = {}
+function collectStorage(storage: StorageLike, data: Record<string, string> = {}): Record<string, string> {
   for (const key of CONFIG_STORAGE_KEYS) {
-    const raw = storage.getItem(key)
+    if (Object.hasOwn(data, key)) continue
+    const raw = key === SESSION_STORAGE_KEY ? readSessionSnapshot(storage) : storage.getItem(key)
     if (raw !== null) data[key] = raw
   }
+  return data
+}
+
+export function buildExportPayload(storage: StorageLike): string {
+  return encodeExport(collectStorage(storage))
+}
+
+export const MAX_CONFIG_BYTES = 16 * 1024 * 1024
+const sizeError = '配置文件超过 16 MiB'
+
+function exceedsConfigLimit(json: string): boolean {
+  // UTF-8 needs at most three bytes per UTF-16 code unit. Avoid copying common small backups.
+  return json.length > MAX_CONFIG_BYTES || (json.length > MAX_CONFIG_BYTES / 3 && new Blob([json]).size > MAX_CONFIG_BYTES)
+}
+
+function encodeExport(data: Record<string, string>): string {
+  const checked = validateConfigData(data)
+  if (!checked.ok) throw new Error(checked.error)
   const envelope: ConfigEnvelope = {
     app: CONFIG_ENVELOPE_APP,
     version: CONFIG_ENVELOPE_VERSION,
     exportedAt: new Date().toISOString(),
     data,
   }
-  return JSON.stringify(envelope, null, 2)
+  const json = JSON.stringify(envelope, null, 2)
+  if (exceedsConfigLimit(json)) throw new Error(sizeError)
+  return json
 }
 
 /** I14-W8：导出后端用户数据源（返回 envelope payload 对象或 null）。 */
@@ -75,10 +95,6 @@ export async function buildExportPayloadAsync(
   backend?: ExportBackend,
 ): Promise<string> {
   const data: Record<string, string> = {}
-  for (const key of CONFIG_STORAGE_KEYS) {
-    const raw = storage.getItem(key)
-    if (raw !== null) data[key] = raw
-  }
   if (backend) {
     const profiles = await backend.loadProfiles()
     if (profiles) data[PROFILE_STORAGE_KEY] = JSON.stringify(profiles)
@@ -87,21 +103,13 @@ export async function buildExportPayloadAsync(
     const retention = await backend.loadRetention?.()
     if (retention) data[RETENTION_STORAGE_KEY] = retention.payload
   }
-  const envelope: ConfigEnvelope = {
-    app: CONFIG_ENVELOPE_APP,
-    version: CONFIG_ENVELOPE_VERSION,
-    exportedAt: new Date().toISOString(),
-    data,
-  }
-  return JSON.stringify(envelope, null, 2)
+  return encodeExport(collectStorage(storage, data))
 }
 
 export type ImportResult = { ok: true; keys: string[] } | { ok: false; error: string }
 
 /** 全量预检（报告 1B.7）：parse envelope + key 白名单 + 值校验，收集 data 但不写盘 */
 export type ImportPreflight = { ok: true; data: Record<string, string>; keys: string[] } | { ok: false; error: string }
-
-const MAX_IMPORT_BYTES = 512 * 1024
 
 /**
  * I14-W8：profiles/sessions envelope 值结构校验——损坏（非数组/缺 id）拒绝；
@@ -119,15 +127,16 @@ function validateEnvelopeArray(raw: string, arrayKey: 'profiles' | 'sessions'): 
     ? (parsed as Record<string, unknown>)[arrayKey] as unknown[]
     : Array.isArray(parsed) ? parsed : null
   if (!array) return false
+  if (arrayKey === 'sessions' && !Array.isArray(parsed) && ![1, 2, 3].includes((parsed as { version: number }).version)) return false
   return array.every(item =>
     !!item && typeof item === 'object'
     && typeof (item as Record<string, unknown>).id === 'string'
-    && ((item as Record<string, unknown>).id as string).length > 0,
+    && ((item as Record<string, unknown>).id as string).trim().length > 0,
   )
 }
 
 export function preflightImportPayload(json: string): ImportPreflight {
-  if (json.length > MAX_IMPORT_BYTES) return { ok: false, error: '配置文件过大（>512KB）' }
+  if (exceedsConfigLimit(json)) return { ok: false, error: sizeError }
   let parsed: unknown
   try {
     parsed = JSON.parse(json)
@@ -148,6 +157,10 @@ export function preflightImportPayload(json: string): ImportPreflight {
   for (const [key, value] of Object.entries(data)) {
     if (allowed.has(key) && typeof value === 'string') collected[key] = value
   }
+  return validateConfigData(collected)
+}
+
+function validateConfigData(collected: Record<string, string>): ImportPreflight {
   const keys = Object.keys(collected)
   if (keys.length === 0) return { ok: false, error: '没有可导入的配置项' }
   // I14-W8：profiles/sessions 值结构校验（损坏拒绝；legacy 形状兼容）
@@ -156,6 +169,13 @@ export function preflightImportPayload(json: string): ImportPreflight {
   }
   if (collected[SESSION_STORAGE_KEY] !== undefined && !validateEnvelopeArray(collected[SESSION_STORAGE_KEY], 'sessions')) {
     return { ok: false, error: '配置中的 Session 数据损坏' }
+  }
+  if (collected[SESSION_STORAGE_KEY]?.includes('"snapshotId"')) {
+    const sessions = JSON.parse(collected[SESSION_STORAGE_KEY])
+    if (Object.hasOwn(sessions, 'snapshotId')) {
+      delete sessions.snapshotId
+      collected[SESSION_STORAGE_KEY] = JSON.stringify(sessions)
+    }
   }
   // I13-W6：保留策略先 validate（T13-7，D-15）——损坏/越档拒绝导入，不静默回退永久落盘
   if (collected[RETENTION_STORAGE_KEY] !== undefined) {

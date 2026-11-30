@@ -31,6 +31,14 @@ export interface DurableSessionOwner {
   localSessionId: string
 }
 
+export function sessionHistoryProfileId(session: { profileId: string; historyProfileId?: string }): string {
+  return session.historyProfileId ?? session.profileId
+}
+
+export function sessionHistoryOwner(session: Required<SessionOwner> & { historyProfileId?: string }): DurableSessionOwner {
+  return { profileId: sessionHistoryProfileId(session), agentId: session.agentId, localSessionId: session.source }
+}
+
 export function toDurableSessionOwnerKey(owner: DurableSessionOwner): string {
   return JSON.stringify([owner.profileId, owner.agentId, owner.localSessionId])
 }

@@ -35,6 +35,7 @@ function createDeps(overrides: Partial<Parameters<typeof removeSessionTransactio
 describe('removeSessionTransaction（DEL-03 本地优先）', () => {
   it('tombstone owner 使用 runtime source，不误用 metadata id', () => {
     expect(sessionDurableOwnerKey(SESSION)).toBe('["p","peri","local:x"]')
+    expect(sessionDurableOwnerKey({ ...SESSION, historyProfileId: 'retired' })).toBe('["retired","peri","local:x"]')
   })
 
   it('成功：deleteSessionLocal → markDeleted → remove/clear → close(best effort) → finalize，返回 ok', async () => {

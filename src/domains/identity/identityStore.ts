@@ -51,7 +51,7 @@ export const refreshSessionsBackend = (): Promise<void> => identityBackendSync()
 const accessor: IdentityStoreAccessor = {
   get: () => useIdentityStore.getState() as IdentityStoreState,
   set: patch => { useIdentityStore.setState(patch as never) },
-  syncToBackend: (domains?: Array<'profiles' | 'sessions'>) => { identityBackendSync().syncIdentityToBackend(domains) },
+  syncToBackend: (domains, changedSessionId) => { identityBackendSync().syncIdentityToBackend(domains, changedSessionId) },
 }
 
 const identityKernel = createSolidStoreKernel<IdentityStoreState>({

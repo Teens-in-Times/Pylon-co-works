@@ -11,16 +11,13 @@
  * 本地删除失败仍返回 transport（可重试），本地会话保留；远端 close/delete/finalize
  * 失败不回滚已完成的本地删除。UI 收尾（关对话框/选中态）由调用方在 ok 后处理。
  */
+import { sessionHistoryOwner } from '../../domains/session/owner.ts'
 import type { Session } from '../../domains/identity/identityStore'
 import type { TransactionResult } from './transactionResult'
 import { toCanonicalOwnerKey } from '../../domains/events/eventSchema'
 
 export function sessionDurableOwnerKey(session: Session): string {
-  return toCanonicalOwnerKey({
-    profileId: session.profileId,
-    agentId: session.agentId,
-    localSessionId: session.source,
-  })
+  return toCanonicalOwnerKey(sessionHistoryOwner(session))
 }
 
 export interface RemoveSessionDeps {

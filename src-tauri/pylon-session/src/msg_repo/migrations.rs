@@ -29,7 +29,7 @@ const USER_DATA_PRESERVED_KEYS: &[&str] = &["profiles"];
 /// （v16 加表、v17 加索引、v18 建立并回填裁剪候选键）；其余旧版本（>0 且不在集合内）
 /// 一律走 ADR-0008「老数据全丢重建」。不复活逐版本迁移链：每个新增原位升级都要显式
 /// 把来源版本登记进来，否则该版本会被重建（丢历史）。
-const IN_PLACE_UPGRADE_SOURCES: &[i64] = &[15, 16, 17];
+const IN_PLACE_UPGRADE_SOURCES: &[i64] = &[15, 16, 17, 18];
 
 const SCHEMA_MANIFEST: &[(&str, &[&str])] = &[
     ("rollup_pending_units", &["sequence", "owner_key"]),
@@ -259,7 +259,102 @@ fn validate_quick_check(conn: &Connection) -> Result<(), SessionError> {
     }
 }
 
-/// 三种路径：建库、v15–v17 原位升级、v15 前按 ADR-0008 重建。原位升级保留已有 canonical 行。
+/// Historical deletion changed only profileId. Only a local:<own id> with a single
+/// canonical owner under a retired profile can be recovered without guessing.
+fn repair_rebound_history_owners(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    use serde_json::Value;
+    use std::collections::{HashMap, HashSet};
+    let read = |key| -> rusqlite::Result<Option<Value>> {
+        tx.query_row("SELECT payload FROM user_data WHERE key=?1", [key], |r| {
+            let value = r
+                .get_ref(0)?
+                .as_str()
+                .ok()
+                .and_then(|text| serde_json::from_str(text).ok());
+            Ok(value)
+        })
+        .optional()
+        .map(Option::flatten)
+    };
+    let (Some(mut data), Some(profiles)) = (read("sessions")?, read("profiles")?) else {
+        return Ok(());
+    };
+    let Some(profiles) = profiles["profiles"].as_array() else {
+        return Ok(());
+    };
+    let active: HashSet<_> = profiles.iter().filter_map(|p| p["id"].as_str()).collect();
+    let Some(rows) = data.get_mut("sessions").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let mut candidates = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let (Some(id), Some(agent), Some(source), Some(profile)) = (
+            row["id"].as_str(),
+            row["agentId"].as_str(),
+            row["source"].as_str(),
+            row["profileId"].as_str(),
+        ) else {
+            continue;
+        };
+        if row["historyProfileId"].is_null()
+            && source.strip_prefix("local:") == Some(id)
+            && active.contains(profile)
+        {
+            // Duplicate rows in old envelopes are ambiguous as well.
+            candidates
+                .entry((agent.to_owned(), source.to_owned()))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some((index, None::<String>)));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    // Seek once per distinct owner in the clustered primary key, without reading event bodies.
+    let mut owners = tx.prepare("WITH RECURSIVE owners(k) AS (
+        SELECT min(owner_key) FROM canonical_events UNION ALL
+        SELECT (SELECT min(owner_key) FROM canonical_events WHERE owner_key>k) FROM owners WHERE k IS NOT NULL
+    ) SELECT k FROM owners WHERE k IS NOT NULL")?;
+    let keys = owners.query_map([], |r| Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned)))?;
+    for key in keys {
+        let Some(key) = key? else { continue };
+        let Ok([profile, agent, source]) = serde_json::from_str::<[String; 3]>(&key) else {
+            continue;
+        };
+        let canonical = serde_json::to_string(&[&profile, &agent, &source])
+            .ok()
+            .as_deref()
+            == Some(key.as_str());
+        if let Some(slot) = candidates.get_mut(&(agent, source)) {
+            if let Some((_, previous)) = slot {
+                if previous.is_some() || active.contains(profile.as_str()) || !canonical {
+                    *slot = None;
+                } else {
+                    *previous = Some(profile);
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    for (index, profile) in candidates.into_values().flatten() {
+        if let Some(profile) = profile {
+            rows[index]["historyProfileId"] = Value::String(profile);
+            changed = true;
+        }
+    }
+    if changed {
+        let payload = data.to_string();
+        if payload.len() <= crate::user_data::MAX_USER_DATA_BYTES {
+            tx.execute(
+                "UPDATE user_data SET payload=?1, revision=revision+1 WHERE key='sessions'",
+                [payload],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 三种路径：建库、v15–v18 原位升级、v15 前按 ADR-0008 重建。原位升级保留已有 canonical 行。
 ///
 /// 重建保留面：`user_data` 的 `profiles` 行（配置）与 `retention_policy` 行（设置）；
 /// 其余历史（canonical_events、墓碑、状态快照、user_data.sessions 会话列表、
@@ -325,8 +420,13 @@ fn migrate(conn: &mut Connection) -> Result<(), SessionError> {
     tx.execute_batch(SCHEMA_SQL).map_err(repo_err)?;
     tx.execute_batch(include_str!("rollup_queue.sql"))
         .map_err(repo_err)?;
-    tx.execute_batch("INSERT OR IGNORE INTO rollup_pending_units SELECT sequence, owner_key FROM rollup_eligible_units")
-        .map_err(repo_err)?;
+    if current < 18 {
+        tx.execute_batch("INSERT OR IGNORE INTO rollup_pending_units SELECT sequence, owner_key FROM rollup_eligible_units")
+            .map_err(repo_err)?;
+    }
+    if IN_PLACE_UPGRADE_SOURCES.contains(&current) {
+        repair_rebound_history_owners(&tx).map_err(repo_err)?;
+    }
     validate_schema_objects(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(repo_err)?;

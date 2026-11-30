@@ -1,4 +1,5 @@
 /** @jsxImportSource solid-js */
+import { sessionHistoryOwner } from '../../domains/session/owner.ts'
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, untrack } from 'solid-js'
 import { appClients } from '../../app/appClients.ts'
 import { IS_TAURI, isBrowserMockRuntime } from '../../infrastructure/tauri/env.ts'
@@ -66,7 +67,7 @@ export interface AgentRendererSuiteWorkbenchProps {
 }
 
 const ownerKey = (session: Session | undefined) => session
-  ? toCanonicalOwnerKey({ profileId: session.profileId, agentId: session.agentId, localSessionId: session.source })
+  ? toCanonicalOwnerKey(sessionHistoryOwner(session))
   : null
 
 const workspaceLabel = (workdir: string | undefined) => workdir

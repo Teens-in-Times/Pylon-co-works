@@ -1,3 +1,4 @@
+import { sessionHistoryProfileId } from '../../domains/session/owner.ts'
 import type { Session } from '../../domains/identity/identityStore.ts'
 import type { NewSessionPayload, SessionClient } from '../../infrastructure/acp/sessionClient.ts'
 import { runSessionPreflight } from '../../plugins/core/sessionCreation/sessionPreflight.ts'
@@ -16,7 +17,7 @@ export async function requestNewSession(
   const preflight = await runSessionPreflight(session, signal)
   return client.newSession({
     agentId: session.agentId,
-    profileId: session.profileId,
+    profileId: sessionHistoryProfileId(session),
     source: session.source,
     cwd: session.workdir || undefined,
     workspaceId: session.workspaceId,

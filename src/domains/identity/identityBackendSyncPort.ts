@@ -19,7 +19,7 @@ export interface IdentityBackendSyncPort {
   /** 后端仓储（Tauri 模式非 null；browser 模式 null——动作据此走 localStorage 路径）。 */
   readonly userDataRepository: UserDataRepository | null
   /** I14-W5 写穿：把 profiles/sessions 当前状态写透到后端 versioned user store。 */
-  syncIdentityToBackend(domains?: Array<'profiles' | 'sessions'>): void
+  syncIdentityToBackend(domains?: Array<'profiles' | 'sessions'>, changedSessionId?: string): void
   /** 等待全部写穿链落定（关闭前 flush / 测试收敛）。 */
   flushIdentityBackend(): Promise<void>
   /** 删除会话等外部后端事务完成后，刷新 sessions revision baseline。 */

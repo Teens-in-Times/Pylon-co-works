@@ -5,7 +5,7 @@ import { IS_TAURI } from '../../infrastructure/tauri/env'
 import { buildExportPayloadAsync, configFileName, preflightImportPayload } from '../../application/configExportImport'
 import { loadRetentionPolicyPayload } from '../../infrastructure/persistence/retentionPolicyRepository'
 import { syncImportedRetentionPolicy } from '../../infrastructure/persistence/retentionPolicyRepository'
-import { useIdentityStore } from '../../domains/identity/identityStore'
+import { flushIdentityBackend, useIdentityStore } from '../../domains/identity/identityStore'
 import { useWorkspaceStore } from '../../domains/workspace/workspaceStore'
 import { reportRuntimeError } from '../../app/runtimeError'
 import { selectUserDataRepository } from '../../infrastructure/persistence/userDataRepository'
@@ -22,6 +22,7 @@ export default function ConfigBackupPanel() {
       // I14-W8：Tauri 模式导出聚合后端 versioned user store（profiles/sessions envelope
       // 权威源）；browser 模式无后端 → 与原 buildExportPayload 等价
       // I13-W6：保留策略后端权威 payload 聚合（Tauri；browser 走 localStorage key）
+      if (isTauri) await flushIdentityBackend()
       const repo = isTauri ? selectUserDataRepository() : null
       const json = await buildExportPayloadAsync(localStorage, repo ? {
         loadProfiles: async () => (await repo.load('profiles'))?.payload ?? null,
@@ -65,21 +66,28 @@ export default function ConfigBackupPanel() {
       if (json === null) return
       const result = await importConfigurationTransaction(json, {
         storage: localStorage,
-        preflight: preflightImportPayload,
-        rehydrate: () => {
-          // I14-W6 CR-01：导入后强制本地读回（读取刚写入的 localStorage）+ 写穿后端，
-          // 避免 Tauri 模式后端权威读回覆盖导入值（导入静默失效）
-          useIdentityStore.getState().hydrateFromLocal()
-          useWorkspaceStore.getState().hydrateWorkspaceSheets()
+        preflight: input => {
+          const result = preflightImportPayload(input)
+          if (result.ok && isTauri) {
+            const status = useIdentityStore.getState().identityPersistence
+            if ((['profiles', 'sessions'] as const).some(domain =>
+              result.keys.includes('pylon-' + domain) && status[domain] === 'degraded-readonly')) {
+              return { ok: false, error: 'SQLite 用户数据处于只读状态，请先恢复连接' }
+            }
+          }
+          return result
+        },
+        rehydrate: async keys => {
+          const domains = (['profiles', 'sessions'] as const).filter(domain => keys.includes('pylon-' + domain))
+          if (domains.length) {
+            await useIdentityStore.getState().hydrateFromLocal(undefined, domains)
+            await flushIdentityBackend()
+          }
+          if (keys.some(key => key.startsWith('pylon-workspace-'))) useWorkspaceStore.getState().hydrateWorkspaceSheets()
+          await syncImportedRetentionPolicy(localStorage, keys)
         },
         reportError: (action, error) => reportRuntimeError(action, error),
       })
-      // I13-W6 CR-001：仅当导入 payload 确含保留策略 key 时写穿后端权威（防本地残留盲写覆盖）
-      if (result.ok) {
-        syncImportedRetentionPolicy(localStorage, result.value).catch(error => {
-          reportRuntimeError('导入保留策略', error)
-        })
-      }
       setMsg(result.ok
         ? `已导入 ${result.value.length} 项配置`
         : `导入失败：${result.message}`)

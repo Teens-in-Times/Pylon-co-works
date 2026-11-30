@@ -35,7 +35,7 @@ export function createProfileActions(accessor: IdentityStoreAccessor): Pick<Iden
       // FE-AUD-002：activeProfileId 落 pylon-profiles
       const ok = persistProfiles(localStorage, { profiles: state.profiles, activeProfileId })
       bumpIdentityMutationSeq()
-      queueMicrotask(() => syncToBackend())
+      queueMicrotask(() => syncToBackend(['profiles']))
       return { activeProfileId, lastPersistError: persistFlag(ok, state.lastPersistError) }
     }),
     addProfile: (p) => {
@@ -45,7 +45,7 @@ export function createProfileActions(accessor: IdentityStoreAccessor): Pick<Iden
       const ok = persistProfiles(localStorage, { profiles, activeProfileId: state.activeProfileId })
       set({ profiles, lastPersistError: persistFlag(ok, state.lastPersistError) })
       bumpIdentityMutationSeq()
-      queueMicrotask(() => syncToBackend())
+      queueMicrotask(() => syncToBackend(['profiles']))
       return p.id
     },
     removeProfile: async (id) => {
@@ -59,6 +59,8 @@ export function createProfileActions(accessor: IdentityStoreAccessor): Pick<Iden
       const userDataRepository = identityBackendSync().userDataRepository
       if (userDataRepository) {
         try {
+          // Actions publish their persistence writes after the store update microtask.
+          await Promise.resolve()
           await userDataRepository.deleteProfile(id)
         } catch (error) {
           reportRuntimeError('删除 Profile（后端事务）', error, undefined, {
@@ -105,7 +107,7 @@ export function createProfileActions(accessor: IdentityStoreAccessor): Pick<Iden
         if (!state.profiles.some(profile => profile.id === id) || state.profiles.length <= 1) return state
         const profiles = state.profiles.filter(profile => profile.id !== id)
         const fallbackProfileId = profiles[0].id
-        const sessions = state.sessions.map(session => session.profileId === id ? { ...session, profileId: fallbackProfileId } : session)
+        const sessions = state.sessions.map(session => session.profileId === id ? { ...session, historyProfileId: session.historyProfileId ?? session.profileId, profileId: fallbackProfileId } : session)
         const sessionsOk = persistMergingUnresolved(sessions, state.turns, state.sessionHydration)
         // 联动：sheet 状态里的 activeProfileId 同步
         const agentStates = Object.fromEntries(Object.entries(identityCrossDomain().sheetAgentStates()).map(([agentId, sheetState]) => [
@@ -187,23 +189,23 @@ export function createProfileActions(accessor: IdentityStoreAccessor): Pick<Iden
       persistProfiles(localStorage, source)
       set({ profiles: source.profiles, activeProfileId: source.activeProfileId })
     },
-    hydrateFromLocal: async (legacy) => {
-      if (!canMutateIdentityDomain(get().identityPersistence, 'profiles', 'sessions')) {
+    hydrateFromLocal: async (legacy, domains = ['profiles', 'sessions']) => {
+      if (!canMutateIdentityDomain(get().identityPersistence, ...domains)) {
         reportRuntimeError('导入用户数据', new Error('SQLite 用户数据处于只读降级状态，请先重试恢复'), undefined, {
           key: 'identity:import',
           scope: { kind: 'app', id: 'identity' },
           source: 'identity',
         })
-        return
+        throw new Error('SQLite 用户数据处于只读降级状态，请先重试恢复')
       }
       // I14-W6 CR-01：导入等"本地已写入"场景——强制本地路径读回（读取刚写入的
       // localStorage），再写穿后端（Tauri 权威源同步），避免导入值被后端陈旧读回覆盖。
       // CR-05：递增 mutation-seq——若启动 hydration 的后端读回仍在飞，落地时 seq 已变
       // → 读回被守卫丢弃，不覆盖导入值（与 mutation 守卫同一保护语义）。
       bumpIdentityMutationSeq()
-      get().hydrateProfilesLocal(legacy)
-      get().hydrateSessionsLocal()
-      syncToBackend()
+      if (domains.includes('profiles')) get().hydrateProfilesLocal(legacy)
+      if (domains.includes('sessions')) get().hydrateSessionsLocal()
+      syncToBackend(domains)
     },
   }
 }

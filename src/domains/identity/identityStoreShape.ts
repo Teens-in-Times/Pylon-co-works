@@ -35,7 +35,7 @@ export interface IdentityStoreState {
   /** I14-W6 CR-01：强制本地路径（导入/浏览器场景）——读取 localStorage 不经后端 */
   hydrateProfilesLocal: (legacy?: ProfilePersistenceState) => void
   /** I14-W6 CR-01：导入等"本地已写入"场景——本地读回 + 写穿后端（Tauri 权威源同步） */
-  hydrateFromLocal: (legacy?: ProfilePersistenceState) => void | Promise<void>
+  hydrateFromLocal: (legacy?: ProfilePersistenceState, domains?: Array<keyof IdentityPersistenceState>) => void | Promise<void>
   addSession: (name: string, agentId?: string, cwd?: { workdir?: string; workspaceId?: string; skills?: string[]; mcpServerIds?: string[]; hookPluginIds?: string[] }) => string
   /** D5：从恢复失败的会话显式创建独立本地分叉；原 Session/remote binding 保持不变。 */
   forkSession: (id: string) => string
@@ -62,7 +62,7 @@ export interface IdentityStoreState {
 export interface IdentityStoreAccessor {
   get: () => IdentityStoreState
   set: (partial: Partial<IdentityStoreState> | ((state: IdentityStoreState) => Partial<IdentityStoreState>)) => void
-  syncToBackend: (domains?: Array<'profiles' | 'sessions'>) => void
+  syncToBackend: (domains?: Array<'profiles' | 'sessions'>, changedSessionId?: string) => void
 }
 
 // I14-W6：mutation 序号——每次 identity mutation 递增；async hydration 在 load 前捕获、

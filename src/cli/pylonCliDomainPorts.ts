@@ -1,3 +1,4 @@
+import { sessionHistoryOwner, toDurableSessionOwnerKey } from '../domains/session/owner.ts'
 import { invoke } from '@tauri-apps/api/core'
 import { useIdentityStore, type Session } from '../domains/identity/identityStore.ts'
 import { errorCode as wireErrorCode } from '../infrastructure/tauri/errorPayload.ts'
@@ -254,14 +255,14 @@ export function createCliSessionControlPort(): SessionControlPort {
         ...session,
         generating,
         liveStats: session.source ? undefined : undefined,
-        ownerKey: JSON.stringify([session.profileId, session.agentId, session.source]),
+        ownerKey: toDurableSessionOwnerKey(sessionHistoryOwner(session)),
       }
     },
     async messages(sessionId, options) {
       const session = resolveSession(sessionId)
       if (!session) throw new Error(`Session 不存在：${sessionId}`)
       throwIfAborted(options.signal ?? new AbortController().signal)
-      const ownerKey = JSON.stringify([session.profileId, session.agentId, session.source])
+      const ownerKey = toDurableSessionOwnerKey(sessionHistoryOwner(session))
       // evt_list 升序分页（before_sequence=null 取最新页）。AI 轮询场景：
       // afterSeq 给定 → 取该序列之后的增量；未给定 → 最新 limit 条。
       const page = await invoke('evt_list', {

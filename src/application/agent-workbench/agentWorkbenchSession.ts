@@ -13,6 +13,7 @@
  * earlier extracted collaborators; the shared binding/fold state lives in the
  * `binding`/`fold` objects below.
  */
+import { sessionHistoryOwner } from '../../domains/session/owner.ts'
 import { createSessionResponseEnvelope, sessionResponseProjectionKey } from './sessionResponseProjection.ts'
 import { messageSnapshotToWorkbenchEnvelopes } from './messageSnapshotProjection.ts'
 import type { Session } from '../../domains/identity/identityStore.ts'
@@ -660,7 +661,7 @@ export function createAgentWorkbenchSessionRuntime(dependencies: Partial<AgentWo
       binding.boundSession = session
       binding.boundProvider = session?.agentId || 'acp'
       binding.source = session?.source
-      binding.ownerKey = session ? toCanonicalOwnerKey({ profileId: session.profileId, agentId: session.agentId, localSessionId: session.source }) : undefined
+      binding.ownerKey = session ? toCanonicalOwnerKey(sessionHistoryOwner(session)) : undefined
       binding.buffered = []
       draft.seen.clear(); draft.activeIds.clear(); draft.interruptedIds.clear()
       draft.reconcilePending = false; draft.liveDuringReconcile = []

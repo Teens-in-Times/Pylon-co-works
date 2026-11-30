@@ -8,6 +8,7 @@
  * come in as injected context; the factory (agentWorkbenchSession.ts) remains
  * the composition root and keeps the live/draft/terminal families.
  */
+import { sessionHistoryProfileId } from '../../domains/session/owner.ts'
 import type { Session } from '../../domains/identity/identityStore.ts'
 import { createWorkbenchEnvelope, type WorkbenchEventEnvelope } from '../../domains/workbench/events/workbenchEventSchema.ts'
 import {
@@ -44,7 +45,7 @@ export function workbenchSessionBindingKey(session: Session | undefined): string
     session.id,
     session.source,
     session.agentId,
-    session.profileId,
+    sessionHistoryProfileId(session),
   ].join('\u0000')
 }
 
