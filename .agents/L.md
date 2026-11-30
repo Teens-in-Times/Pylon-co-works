@@ -21,8 +21,3 @@
 - [Miyaki Kumo] #702~#707 后端审查修复批次（隔离工作树 `G:/Project/prism-team-workdir/prism-backend-review`，分支 `fix/backend-review-702-707`）：文件域 `src-tauri/src/{lib.rs,runtime.rs,permission.rs,lifecycle/mcp.rs,session/**}`、`src-tauri/pylon-acp/src/engine/inbound.rs`、`src-tauri/pet` 无涉；ADR-0039、`docs/说明书` 对应表述、本 record。避让 #602（ci.yml/pylon-foundations/test_utils 不碰）、#593/#600、共享树 #699/#708（前端）。
 
 - [Codex] #747 双模式前端打磨。聊天渲染与输入、工作台导航与首页、设置与插件管理分别并行；内置工具页面、验收和记录由主 agent 负责。
-- [Codex] #753 / #611 工作页启动器与跨会话搜索、MsgRepo 保留清理、ACP 与前端测试（命令首发、主题迁移、FakeInvoke）、启动相位、对应说明书和记录；三线并行，协调提交由 Codex 负责。
-- [Codex] #753 全量复验追加：Vitest 项目分类、interfaceModeScenes 与 FileSheetView 集成用例，及搜索片段使用的 messageSearchIndex。
-
-- [Codex] 遗留 issue 清理，分支 codex/backlog-memory，独立工作树 D:/Projects/pylon-backlog-memory。并行文件域为聊天输入与侧栏（#699/#700/#708/#410）、模式与预设及皮肤（#266/#607/#615）、Browser 与 WebView 性能取证（#610/#614/#567）；主线负责预测与内核、内存基准、整体验证及记录。
- - [Codex] #761 第二轮性能施工，codex/perf-round-two。并行域为投影冷重放、渲染/流式显示、Rust 存储与 IPC；主线负责启动与资源生命周期、同负载复测、原生验收、门禁与 PR。追加算法排查：主线改 canonical 恢复锚点；并行域分别为消息规则批投影、流式显字和 compact 分页。
