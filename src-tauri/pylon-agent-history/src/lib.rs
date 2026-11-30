@@ -16,7 +16,7 @@
 
 mod claude_code;
 
-pub use claude_code::{ClaudeCodeParser, CLAUDE_CODE_PROJECTS_DIR};
+pub use claude_code::{ClaudeCodeParser, TranscriptSegment, CLAUDE_CODE_PROJECTS_DIR};
 
 use std::path::Path;
 

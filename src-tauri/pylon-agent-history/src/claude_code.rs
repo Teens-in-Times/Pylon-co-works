@@ -13,8 +13,11 @@
 //! （带 `stop_reason` 的行即最后一行）才产出——终态行的 content 是完整快照；
 //! usage 同理按 id 只留终值，仅在 `done` 事件带出一次。
 
-use std::io::{BufRead, BufReader};
+use sha2::{Digest, Sha256};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
@@ -37,10 +40,21 @@ impl ExternalHistoryParser for ClaudeCodeParser {
     }
 
     fn discover(&self, projects_root: &Path) -> Vec<ExternalSessionSummary> {
-        self.discover_with_paths(projects_root)
-            .into_iter()
-            .map(|(_, summary)| summary)
-            .collect()
+        // A list-only scan does not need byte fingerprints. Compute them in the
+        // import scan that actually hands out verified read locations.
+        let mut summaries = Vec::new();
+        for path in jsonl_files(projects_root) {
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if let Ok(segments) =
+                parse_segments(&path, BufReader::new(file), None, 0, 0, None, false)
+            {
+                summaries.extend(segments.into_iter().map(|(_, s)| s.summary));
+            }
+        }
+        summaries.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        summaries
     }
 
     fn read(
@@ -65,40 +79,177 @@ impl ExternalHistoryParser for ClaudeCodeParser {
     }
 }
 
-impl ClaudeCodeParser {
-    /// Keep native file paths for same-scan imports, including non-UTF-8 paths.
-    /// The string in a serialized summary is only for display.
-    pub fn discover_with_paths(
-        &self,
-        root: &Path,
-    ) -> Vec<(std::path::PathBuf, ExternalSessionSummary)> {
-        let mut found = Vec::new();
-        for path in jsonl_files(root) {
-            if let Ok(segments) = parse_file(&path, None) {
-                found.extend(segments.into_iter().map(|s| (path.clone(), s.summary)));
-            }
-        }
-        found.sort_by(|(_, a), (_, b)| a.started_at.cmp(&b.started_at));
-        found
+/// Byte range and content fingerprint for one segment from a single discovery pass.
+#[derive(Clone)]
+pub struct TranscriptSegment {
+    path: Arc<Path>,
+    stamp: FileStamp,
+    range: SegmentRange,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    length: u64,
+    modified: Option<SystemTime>,
+}
+impl FileStamp {
+    fn read(file: &std::fs::File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            length: meta.len(),
+            modified: meta.modified().ok(),
+        })
     }
+}
+#[derive(Clone)]
+struct SegmentRange {
+    start: u64,
+    end: u64,
+    index: usize,
+    initial_title: Option<String>,
+    digest: [u8; 32],
+}
+struct Span {
+    start: u64,
+    index: usize,
+    initial_title: Option<String>,
+    hasher: Sha256,
+}
+impl Span {
+    fn finish(&mut self, end: u64) -> SegmentRange {
+        SegmentRange {
+            start: self.start,
+            end,
+            index: self.index,
+            initial_title: self.initial_title.take(),
+            digest: std::mem::take(&mut self.hasher).finalize().into(),
+        }
+    }
+}
 
-    /// Read one segment from the path discovered in this scan. Rolled and
-    /// renamed transcripts do not need to rediscover every file for each import.
-    pub fn read_file(
-        &self,
-        path: &Path,
-        external_id: &str,
-    ) -> Result<ExternalSessionRecord, ExternalHistoryError> {
-        let segment = parse_file(path, Some(external_id))
-            .map_err(ExternalHistoryError::Io)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| ExternalHistoryError::SessionNotFound(external_id.to_string()))?;
+fn changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "external history transcript changed after scan. Rescan to import.",
+    )
+}
+
+impl TranscriptSegment {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn read(&self, external_id: &str) -> Result<ExternalSessionRecord, ExternalHistoryError> {
+        let mut file = std::fs::File::open(&self.path).map_err(ExternalHistoryError::Io)?;
+        if FileStamp::read(&file).map_err(ExternalHistoryError::Io)? != self.stamp {
+            return Err(ExternalHistoryError::Io(changed()));
+        }
+        let range = &self.range;
+        file.seek(SeekFrom::Start(range.start))
+            .map_err(ExternalHistoryError::Io)?;
+        // Put Take below BufReader, so adjacent small segments never reread one
+        // another's pages. The original file handle also serves the final check.
+        let reader = BufReader::new((&mut file).take(range.end - range.start));
+        let mut found = parse_segments(
+            &self.path,
+            reader,
+            Some(external_id),
+            range.start,
+            range.index,
+            range.initial_title.clone(),
+            true,
+        )
+        .map_err(ExternalHistoryError::Io)?;
+        let Some((read, segment)) = found.pop() else {
+            return Err(ExternalHistoryError::Io(changed()));
+        };
+        if read.start != range.start
+            || read.end != range.end
+            || read.digest != range.digest
+            || FileStamp::read(&file).map_err(ExternalHistoryError::Io)? != self.stamp
+        {
+            return Err(ExternalHistoryError::Io(changed()));
+        }
         Ok(ExternalSessionRecord {
             summary: segment.summary,
             events: segment.events,
         })
     }
+}
+impl ClaudeCodeParser {
+    pub fn discover_segments(
+        &self,
+        root: &Path,
+    ) -> Result<Vec<(TranscriptSegment, ExternalSessionSummary)>, ExternalHistoryError> {
+        let mut found = Vec::new();
+        for path in jsonl_files(root) {
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(stamp) = FileStamp::read(&file) else {
+                continue;
+            };
+            let Ok(segments) = parse_segments(&path, BufReader::new(&file), None, 0, 0, None, true)
+            else {
+                continue;
+            };
+            if FileStamp::read(&file).map_err(ExternalHistoryError::Io)? != stamp {
+                return Err(ExternalHistoryError::Io(changed()));
+            }
+            let path: Arc<Path> = path.into();
+            found.extend(segments.into_iter().map(|(range, segment)| {
+                (
+                    TranscriptSegment {
+                        path: path.clone(),
+                        stamp: stamp.clone(),
+                        range,
+                    },
+                    segment.summary,
+                )
+            }));
+        }
+        found.sort_by(|(_, a), (_, b)| a.started_at.cmp(&b.started_at));
+        Ok(found)
+    }
+    fn read_file(
+        &self,
+        path: &Path,
+        external_id: &str,
+    ) -> Result<ExternalSessionRecord, ExternalHistoryError> {
+        let file = std::fs::File::open(path).map_err(ExternalHistoryError::Io)?;
+        let (_, segment) = parse_segments(
+            path,
+            BufReader::new(file),
+            Some(external_id),
+            0,
+            0,
+            None,
+            false,
+        )
+        .map_err(ExternalHistoryError::Io)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ExternalHistoryError::SessionNotFound(external_id.to_string()))?;
+        Ok(ExternalSessionRecord {
+            summary: segment.summary,
+            events: segment.events,
+        })
+    }
+}
+
+fn unlabeled_file_key(path: &Path, first_record: &Value) -> String {
+    // Relative project and file components survive moving the CLI's projects root.
+    let mut digest = Sha256::new();
+    for name in [path.parent().and_then(Path::file_name), path.file_name()]
+        .into_iter()
+        .flatten()
+    {
+        let bytes = name.as_encoded_bytes();
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    // An append preserves this anchor; replacing a file with a different first
+    // record does not silently reuse the sealed session's identity.
+    serde_json::to_writer(&mut digest, first_record).expect("JSON values can be hashed");
+    format!("{:x}", digest.finalize())
 }
 
 /// 会话根下的 `*/*.jsonl` 两层布局（一层 munged-cwd 目录 + 一层会话文件）。
@@ -271,14 +422,25 @@ fn truncate_title(text: &str) -> String {
 
 /// 解析单个 JSONL 文件为段列表（`/clear` 滚动链 ⇒ 多段）。
 /// summary 行的标题记为 pending，赋给其后换出的首个段（文件级摘要语义）。
-fn parse_file(path: &Path, target_id: Option<&str>) -> std::io::Result<Vec<Segment>> {
-    let mut reader = BufReader::new(std::fs::File::open(path)?);
+fn parse_segments(
+    path: &Path,
+    mut reader: impl BufRead,
+    target_id: Option<&str>,
+    mut offset: u64,
+    segment_index: usize,
+    mut pending_title: Option<String>,
+    fingerprint: bool,
+) -> io::Result<Vec<(SegmentRange, Segment)>> {
     let mut buffer = Vec::new();
-    let mut segment_index = 0usize;
+    let mut span = Span {
+        start: offset,
+        index: segment_index,
+        initial_title: pending_title.clone(),
+        hasher: Sha256::new(),
+    };
     let source_path = path.to_string_lossy().to_string();
-    let mut segments: Vec<Segment> = Vec::new();
+    let mut segments = Vec::new();
     let mut builder: Option<SegmentBuilder> = None;
-    let mut pending_title: Option<String> = None;
     // 同一 message.id 的最新 usage（流式累计快照，取终值）。
     let mut usage_by_message: std::collections::HashMap<String, Value> =
         std::collections::HashMap::new();
@@ -288,7 +450,35 @@ fn parse_file(path: &Path, target_id: Option<&str>) -> std::io::Result<Vec<Segme
         if reader.read_until(b'\n', &mut buffer)? == 0 {
             break;
         }
-        let line = match serde_json::from_slice::<Value>(&buffer) {
+        let parsed = serde_json::from_slice::<Value>(&buffer);
+        let session_id = parsed
+            .as_ref()
+            .ok()
+            .and_then(|line| line.get("sessionId"))
+            .and_then(Value::as_str);
+        if builder
+            .as_ref()
+            .zip(session_id)
+            .is_some_and(|(current, id)| current.external_id != id)
+        {
+            let finished = builder.take().unwrap();
+            let range = span.finish(offset);
+            if target_id == Some(finished.external_id.as_str()) {
+                return Ok(vec![(range, finished.finish())]);
+            }
+            if target_id.is_none() {
+                segments.push((range, finished.finish()));
+            }
+            span.start = offset;
+            span.index += 1;
+            span.initial_title = pending_title.clone();
+            usage_by_message.clear();
+        }
+        if fingerprint {
+            span.hasher.update(&buffer);
+        }
+        offset += buffer.len() as u64;
+        let line = match &parsed {
             Ok(line) => line,
             Err(_) => {
                 if let Some(builder) = builder.as_mut() {
@@ -297,22 +487,6 @@ fn parse_file(path: &Path, target_id: Option<&str>) -> std::io::Result<Vec<Segme
                 continue;
             }
         };
-        // 滚动链：sessionId 变化即换段（旧段封存、新段以 pending 标题开局）。
-        let session_id = line.get("sessionId").and_then(Value::as_str);
-        if let (Some(current), Some(id)) = (&builder, session_id) {
-            if current.external_id != id {
-                if let Some(finished) = builder.take() {
-                    if target_id == Some(finished.external_id.as_str()) {
-                        return Ok(vec![finished.finish()]);
-                    }
-                    if target_id.is_none() {
-                        segments.push(finished.finish());
-                    }
-                    segment_index += 1;
-                    usage_by_message.clear();
-                }
-            }
-        }
         // summary 行是文件级元数据（无 sessionId，通常在文件头）：只记 pending
         // 标题，不得开出占位空段。
         if line.get("type").and_then(Value::as_str) == Some("summary") {
@@ -329,9 +503,13 @@ fn parse_file(path: &Path, target_id: Option<&str>) -> std::io::Result<Vec<Segme
             continue;
         }
         if builder.is_none() {
-            let id = session_id
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{AGENT_ID}#unlabeled-{segment_index}"));
+            let id = session_id.map(str::to_string).unwrap_or_else(|| {
+                format!(
+                    "{AGENT_ID}#unlabeled-{}-{}",
+                    unlabeled_file_key(path, line),
+                    span.index
+                )
+            });
             let mut fresh = SegmentBuilder::new(&id, &source_path, target_id == Some(id.as_str()));
             if let Some(title) = pending_title.take() {
                 fresh.title = Some(title);
@@ -364,10 +542,10 @@ fn parse_file(path: &Path, target_id: Option<&str>) -> std::io::Result<Vec<Segme
                     builder.skipped += 1;
                     continue;
                 }
-                parse_user_line(&line, &timestamp, builder);
+                parse_user_line(line, &timestamp, builder);
             }
             "assistant" => {
-                parse_assistant_line(&line, &timestamp, builder, &mut usage_by_message);
+                parse_assistant_line(line, &timestamp, builder, &mut usage_by_message);
             }
             // system / 未知类型：跳过计数（unknown 不静默）。
             _ => {
@@ -377,7 +555,7 @@ fn parse_file(path: &Path, target_id: Option<&str>) -> std::io::Result<Vec<Segme
     }
     if let Some(finished) = builder {
         if target_id.is_none_or(|id| id == finished.external_id) {
-            segments.push(finished.finish());
+            segments.push((span.finish(offset), finished.finish()));
         }
     }
     Ok(segments)
@@ -566,16 +744,48 @@ mod tests {
 
     #[test]
     fn direct_segment_read_preserves_rollover_identity_and_order() {
-        let summaries = ClaudeCodeParser.discover_with_paths(&fixture_root("clear-rollover"));
+        let summaries = ClaudeCodeParser
+            .discover_segments(&fixture_root("clear-rollover"))
+            .unwrap();
         assert_eq!(summaries.len(), 2);
-        assert_eq!(summaries[0].0, summaries[1].0);
-        for (path, summary) in summaries {
-            let record = ClaudeCodeParser
-                .read_file(&path, &summary.external_id)
-                .unwrap();
+        assert_eq!(summaries[0].0.path(), summaries[1].0.path());
+        for (location, summary) in summaries {
+            let record = location.read(&summary.external_id).unwrap();
             assert_eq!(record.summary, summary);
             assert_eq!(record.events.len() as u64, summary.event_count);
         }
+    }
+
+    #[test]
+    fn offset_reads_reject_same_size_rewrites_even_with_original_mtime() {
+        use std::fs::{File, FileTimes};
+        let root = std::env::temp_dir().join(format!("pylon-claude-offset-{}", std::process::id()));
+        let dir = root.join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roll.jsonl");
+        let line = |id, text| {
+            format!(
+                "{}\n",
+                json!({"sessionId":id,"type":"user","message":{"content":text}})
+            )
+        };
+        std::fs::write(&path, line("a", "one") + &line("b", "two")).unwrap();
+        let mut scanned = ClaudeCodeParser.discover_segments(&root).unwrap();
+        let (location, summary) = scanned.pop().unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, line("a", "one") + &line("b", "bad")).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert!(location
+            .read(&summary.external_id)
+            .unwrap_err()
+            .to_string()
+            .contains("changed after scan"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
