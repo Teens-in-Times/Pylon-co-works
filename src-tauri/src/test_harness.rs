@@ -1093,21 +1093,20 @@ mod tests {
                 .handle_incoming(source, &msg_id, "from adapter", Some("member"), None)
                 .unwrap()
                 .unwrap();
-            let activation = runtime.agent_lifecycle.lock().await;
-            runtime.agent_runtime.lock().unwrap().status = pending;
             let window = harness.window().as_ref().window();
             // A connected agent can also deliver while the main window is absent.
             let host_window = (index == 0).then_some(&window);
             let delivery = crate::dispatch_gateway_ingest(&state, host_window, &resolved);
             tokio::pin!(delivery);
-            tokio::select! {
-                biased;
-                () = &mut delivery => panic!("delivery finished before activation"),
-                () = std::future::ready(()) => {}
+            {
+                use std::future::Future;
+                let _activation = runtime.agent_lifecycle.lock().await;
+                runtime.agent_runtime.lock().unwrap().status = pending;
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(delivery.as_mut().poll(&mut context).is_pending());
+                assert_eq!(outgoing_prompt_count(&runtime), index);
+                runtime.agent_runtime.lock().unwrap().status = AgentLifecycleStatus::Connected;
             }
-            assert_eq!(outgoing_prompt_count(&runtime), index);
-            runtime.agent_runtime.lock().unwrap().status = AgentLifecycleStatus::Connected;
-            drop(activation);
             delivery.await;
             assert_eq!(outgoing_prompt_count(&runtime), index + 1);
             assert!(harness
