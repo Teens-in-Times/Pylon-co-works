@@ -36,12 +36,18 @@ const MAX_SEQUENCE_SQL: &str = "SELECT MAX(sequence) FROM canonical_events WHERE
 const LAST_TURN_BOUNDARY_SQL: &str = "SELECT COALESCE(MAX(sequence), 0) FROM canonical_events
      WHERE owner_key = ?1 AND event_type IN ('turn.completed', 'turn.failed', 'turn.unit') AND sequence < ?2";
 pub(super) const COMPACT_METADATA_SQL: &str =
-    "SELECT sequence, event_type = 'turn.unit' FROM canonical_events
-     WHERE owner_key = ?1 AND sequence > ?2 ORDER BY sequence";
+    "SELECT sequence, CASE WHEN event_type <> 'turn.unit' THEN 0
+        WHEN NOT EXISTS (SELECT 1 FROM rollup_migration_state s
+                         WHERE s.owner_key=e.owner_key AND s.unit_event_id=e.owner_key || '#' || e.sequence
+                           AND s.state='mismatch') THEN 1 END
+     FROM canonical_events e WHERE owner_key = ?1 AND sequence > ?2 ORDER BY sequence";
 pub(super) const COMPACT_SPANS_SQL: &str =
-    "SELECT rollup_seq_start, rollup_seq_end FROM canonical_events
+    "SELECT rollup_seq_start, rollup_seq_end FROM canonical_events e
      WHERE owner_key = ?1 AND event_type = 'turn.unit'
-       AND rollup_seq_end >= ?2 AND rollup_seq_start <= ?3";
+       AND rollup_seq_end >= ?2 AND rollup_seq_start <= ?3
+       AND NOT EXISTS (SELECT 1 FROM rollup_migration_state s
+                       WHERE s.owner_key=e.owner_key AND s.unit_event_id=e.owner_key || '#' || e.sequence
+                         AND s.state='mismatch')";
 /// v15 存储列序（list/compact/trim 三路共用；尾部 rollup 列为 turn.unit 专用）。
 const EVENT_COLUMNS: &str = "owner_key, remote_session_id, sequence, client_generation, occurred_at, received_at, event_type, payload_version, identity, typed_payload, raw_payload, created_at, provenance, rollup_seq_start, rollup_seq_end";
 
@@ -787,7 +793,7 @@ impl EventRepo {
     }
 
     /// #81 L2：compact 读——返回「单元 + 未覆盖行」（升序）。被 turn.unit 覆盖的
-    /// 行不再读取（L3 裁剪后这些行已删除），前端读/解析行数随单元粒度下降。
+    /// 行不再读取。已标记 mismatch 的单元不能覆盖来源行，其载荷也不再交付。
     ///
     /// #205：过滤**不**下推成按跨度内联的 SQL 谓词（跨度过千时表达式深度/参数个数越线），
     /// 而是先用一条只取 `sequence/event_type` 两列的元数据扫描判定「这一行要不要」，再按
@@ -846,9 +852,12 @@ impl EventRepo {
                         break;
                     };
                     let sequence: i64 = row.get(0)?;
-                    let unit: bool = row.get(1)?;
                     *cursor = Some(sequence);
                     *budget = budget.saturating_sub(1);
+                    // 已标记 mismatch 的单元仍计入扫描预算，跳过其载荷。
+                    let Some(unit) = row.get::<_, Option<bool>>(1)? else {
+                        continue;
+                    };
                     // 预算按物理行扣除。已知覆盖的普通行无需再进入分配与跨度筛选。
                     if unit || covered_through.is_none_or(|end| sequence > end) {
                         batch.push((sequence, unit));
@@ -986,63 +995,38 @@ impl EventRepo {
         let Some(stored) = stored else {
             return Ok(None);
         };
-        let unit = stored.decode()?;
-        let outcome = Self::trim_one_unit(&tx, &unit)?;
+        let (owner_key, event_id) = stored.trim_identity();
+        let outcome = match stored.decode() {
+            Ok(unit) => Self::trim_one_unit(&tx, unit)?,
+            Err(EventError::Corrupt(_)) => RollupUnitOutcome::ShaMismatch,
+            Err(error) => return Err(error),
+        };
+        let state = match outcome {
+            RollupUnitOutcome::ShaMismatch => "mismatch",
+            RollupUnitOutcome::Trimmed | RollupUnitOutcome::AlreadyGone => "trimmed",
+        };
+        Self::mark_rollup_state(&tx, &owner_key, &event_id, state)?;
         tx.commit()?;
         Ok(Some(outcome))
     }
 
     fn trim_one_unit(
         tx: &rusqlite::Transaction<'_>,
-        unit: &CanonicalEventRow,
+        unit: CanonicalEventRow,
     ) -> Result<RollupUnitOutcome, EventError> {
-        let owner_key = &unit.owner_key;
-        let span = unit.rollup_seq_start.zip(unit.rollup_seq_end).or_else(|| {
-            // 旧库未回填跨度列时使用单元内的元数据。
-            let typed = unit.typed_payload.as_ref()?;
-            Some((
-                typed.get("seqStart")?.as_i64()?,
-                typed.get("seqEnd")?.as_i64()?,
-            ))
-        });
-        let Some((start, end)) =
-            span.filter(|&(start, end)| start >= 1 && start <= end && end < unit.sequence)
-        else {
-            // #762：永久跳过必须落库，否则下一次 claim 仍会选中同一坏单元。
-            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "mismatch")?;
+        // 先校验落库 segments，只带摘要及信封字段去读取来源，避免两棵载荷树同时驻留。
+        let Some(proof) = crate::turn_rollup::TrimProof::from_unit(unit) else {
             return Ok(RollupUnitOutcome::ShaMismatch);
         };
-        let rows = query_event_rows(tx, owner_key, start, end)?;
+        let rows = query_event_rows(tx, &proof.owner_key, proof.start, proof.end)?;
         if rows.is_empty() {
-            // 续跑：行已删除（上次运行在标记前中断）→ 只补标记
-            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "trimmed")?;
             return Ok(RollupUnitOutcome::AlreadyGone);
         }
-        // #380-b：重折必须按**单元自己记录的方案**——方案一变，同一批行折出的 segments 就不同，
-        // 认错方案会让旧单元永远 ShaMismatch（保留行、永久跳过，等于迁移停摆）。
-        let scheme = unit
-            .typed_payload
-            .as_ref()
-            .and_then(|typed| typed.get("foldScheme"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let rebuilt = crate::turn_rollup::fold_turn_rows_with_scheme(&rows, scheme.as_deref());
-        let expected = unit
-            .typed_payload
-            .as_ref()
-            .and_then(|typed| typed.get("contentSha256"))
-            .and_then(serde_json::Value::as_str);
-        // 未知方案的空串表示无法重折。旧行里即使也存了空串，仍无可核验的摘要。
-        if rebuilt.content_sha256.is_empty() || expected != Some(rebuilt.content_sha256.as_str()) {
-            // 折叠前后文本等价校验失败：保留行（不丢弃），永久跳过并计入
-            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "mismatch")?;
+        if !proof.matches_sources(&rows) {
             return Ok(RollupUnitOutcome::ShaMismatch);
         }
-        tx.prepare_cached("DELETE FROM canonical_events WHERE owner_key = ?1 AND sequence >= ?2 AND sequence <= ?3")
-            .map_err(EventError::from)?
-            .execute(params![owner_key, start, end])
-            .map_err(EventError::from)?;
-        Self::mark_rollup_state(tx, owner_key, &unit.event_id, "trimmed")?;
+        tx.prepare_cached("DELETE FROM canonical_events WHERE owner_key = ?1 AND sequence >= ?2 AND sequence <= ?3")?
+            .execute(params![proof.owner_key, proof.start, proof.end])?;
         Ok(RollupUnitOutcome::Trimmed)
     }
 
