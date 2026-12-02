@@ -526,7 +526,7 @@ pub(crate) async fn message_received_hook_outcome<R: tauri::Runtime>(
         HookDispatchOutcome::Answered(response) => {
             let decision = interpret_message_received_response(&response, &resolved.content);
             if decision == MessageReceivedDecision::Drop {
-                rollback_ingest_seen(state, resolved);
+                state.gateway.rollback_ingest_seen(resolved);
                 tracing::info!(
                     "message.received hook dropped inbound message from {}",
                     resolved.source
@@ -546,16 +546,6 @@ pub(crate) async fn message_received_hook_outcome<R: tauri::Runtime>(
             MessageReceivedDecision::Continue {
                 content: resolved.content.clone(),
             }
-        }
-    }
-}
-
-/// C14 语义复刻（lib.rs 既有失败路径）：发送侧丢弃时回滚适配器去重窗口，
-/// resume 重放可重新 ingest。
-fn rollback_ingest_seen(state: &crate::AppState, resolved: &crate::gateway::ResolvedIngest) {
-    if let Some(msg_id) = resolved.msg_id.as_deref() {
-        if let Some(adapter) = state.gateway.adapter_for_source(&resolved.source) {
-            adapter.rollback_seen(msg_id);
         }
     }
 }

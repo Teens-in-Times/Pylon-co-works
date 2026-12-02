@@ -11,30 +11,19 @@
  * 本地删除失败仍返回 transport（可重试），本地会话保留；远端 close/delete/finalize
  * 失败不回滚已完成的本地删除。UI 收尾（关对话框/选中态）由调用方在 ok 后处理。
  */
+import { sessionHistoryOwner } from '../../domains/session/owner.ts'
 import type { Session } from '../../domains/identity/identityStore'
 import type { TransactionResult } from './transactionResult'
 import { toCanonicalOwnerKey } from '../../domains/events/eventSchema'
 
 export function sessionDurableOwnerKey(session: Session): string {
-  return toCanonicalOwnerKey({
-    profileId: session.profileId,
-    agentId: session.agentId,
-    localSessionId: session.source,
-  })
+  return toCanonicalOwnerKey(sessionHistoryOwner(session))
 }
 
 export interface RemoveSessionDeps {
   findSession: (id: string) => Session | undefined
   /** DEL-03（§5.13 步骤 1-4）：本地优先删除（OwnerKey 校验 + deleting tombstone + 本地事务删除）；失败 → 可重试错误 */
   deleteSessionLocal: (session: Session) => Promise<unknown>
-  /** user_session_delete 会直接推进后端 sessions revision；删除后刷新前端 baseline。 */
-  refreshSessionsBackend?: () => Promise<void>
-  /**
-   * tombstone 提交成功后的即时 canonical 闸门。必须在任何异步 revision 刷新前
-   * 取消在途写，避免删除竞态把 event_session_deleted 当成用户错误；可选以兼容
-   * 只关心最终清理的测试/调用方。
-   */
-  markSessionDeleting?: (sessionId: string) => void
   /** DEL-04（§5.13）：删除终态——主动 cancel/mark deleted（清调度器 timer/dirty/revision 并
    *  拒绝该 session 的迟到写）；dispose() 只清 dirty 不是删除语义，必须显式调用 */
   markSessionDeleted: (sessionId: string) => void
@@ -49,7 +38,7 @@ export interface RemoveSessionDeps {
   deleteSessionRemote?: (session: Session) => Promise<unknown>
   /** DEL-03 终态化：deleting → deleted（best effort，失败仅报告） */
   finalizeSessionDelete: (session: Session) => Promise<unknown>
-  removeSession: (id: string) => void
+  removeSession: (id: string) => void | Promise<void>
   clearMessages: (id: string) => void
   reportError: (action: string, error: unknown) => void
   /** API 1.3 生命周期通知:GUI 删除路径的 closing→deleting→deleted→closed 序列(观察语义)。 */
@@ -70,23 +59,16 @@ export async function removeSessionTransaction(id: string, deps: RemoveSessionDe
     deps.reportError('删除会话记录', error)
     return { ok: false, kind: 'transport', message: error instanceof Error ? error.message : '删除会话失败', cause: error }
   }
-  // tombstone 已由后端原子提交；先封住 canonical 在途写，再等待 sessions
-  // revision 刷新。最终 markSessionDeleted 仍在下方执行，兼容未提供即时钩子的调用方。
-  deps.markSessionDeleting?.(id)
-  // 删除命令已经直接修改后端 sessions envelope。先刷新 repository baseline，
-  // 再执行 removeSession 的完整快照同步，避免使用删除前 revision 自致冲突。
-  if (deps.refreshSessionsBackend) {
-    try {
-      await deps.refreshSessionsBackend()
-    } catch (error) {
-      deps.reportError('刷新用户数据 revision', error)
-      return { ok: false, kind: 'transport', message: error instanceof Error ? error.message : '刷新用户数据失败', cause: error }
-    }
-  }
-  // 本地删除成功即完成：DEL-04 主动 cancel 调度器未落盘写（不得复活）→ 清理 UI/localStorage
+  // DEL-04：在任何异步钩子或权威列表读取前封住迟到的 canonical 写。
   deps.markSessionDeleted(id)
   await notifyHook('session.deleting')
-  deps.removeSession(id)
+  let result: TransactionResult<string> = { ok: true, value: id }
+  try {
+    await deps.removeSession(id)
+  } catch (error) {
+    result = { ok: false, kind: 'mismatch', message: '会话已删除，列表刷新失败', cause: error }
+    deps.reportError('读取删除后的会话列表', error)
+  }
   deps.clearMessages(id)
   await notifyHook('session.deleted')
   // §5.13 远端 close best effort：失败仅报告，不阻断本地删除
@@ -109,5 +91,5 @@ export async function removeSessionTransaction(id: string, deps: RemoveSessionDe
     deps.reportError('确认删除', error)
   }
   await notifyHook('session.closed')
-  return { ok: true, value: id }
+  return result
 }

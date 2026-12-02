@@ -134,6 +134,33 @@ describe('PluginScope', () => {
     vi.useRealTimers()
   })
 
+  it('unsubscribes immediately and forgets completed timers before calling the handler', async () => {
+    vi.useFakeTimers()
+    try {
+      const scope = new PluginScope('test@release')
+      const target = new EventTarget()
+      const listener = vi.fn()
+      const unsubscribe = scope.listen(target, 'ping', listener)
+      expect(scope.size).toBe(1)
+      unsubscribe()
+      unsubscribe()
+      target.dispatchEvent(new Event('ping'))
+      expect(listener).not.toHaveBeenCalled()
+      expect(scope.size).toBe(0)
+      const timer = vi.fn((value: string) => {
+        expect(value).toBe('passed through')
+        expect(scope.size).toBe(0)
+      })
+      scope.setTimeout(timer, 10, 'passed through')
+      expect(scope.size).toBe(1)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(timer).toHaveBeenCalledOnce()
+      expect(await scope.dispose()).toMatchObject({ disposed: 0, remaining: 0 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('scope 释放后拒绝登记新资源', async () => {
     const scope = new PluginScope('builtin.test@instance-1')
     await scope.dispose()

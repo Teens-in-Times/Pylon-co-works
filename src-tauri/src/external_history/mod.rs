@@ -7,10 +7,11 @@
 //! Claude Code 一家；第二家（Codex）接入时在本模块注册解析器即可（trait 同构）。
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use pylon_agent_history::{ClaudeCodeParser, ExternalHistoryParser, ExternalSessionSummary};
-use pylon_session::event_repo::{EventService, ExternalHistoryImportResult};
+use pylon_agent_history::{
+    ClaudeCodeParser, ExternalHistoryParser, ExternalSessionSummary, TranscriptSegment,
+};
+use pylon_session::event_repo::EventService;
 use pylon_session::owner::DurableSessionOwner;
 use serde::Serialize;
 
@@ -63,77 +64,226 @@ pub(crate) async fn external_history_import(
 ) -> Result<Vec<SessionImportOutcome>, PylonError> {
     let service = crate::session::event_service_of(state.inner()).map_err(PylonError::from)?;
     let root = projects_root()?;
-    let summaries = tokio::task::spawn_blocking(move || parser().discover(&root))
+    let summaries = tokio::task::spawn_blocking(move || parser().discover_segments(&root))
         .await
-        .map_err(|error| PylonError::Protocol(format!("scan task failed: {error}")))?;
-    let wanted: Option<Vec<String>> = external_ids;
+        .map_err(|error| PylonError::Protocol(format!("scan task failed: {error}")))?
+        .map_err(|error| PylonError::Protocol(format!("external history scan: {error}")))?;
+    let wanted = external_ids.map(|ids| ids.into_iter().collect::<std::collections::HashSet<_>>());
     let mut outcomes = Vec::new();
-    for summary in summaries {
-        if let Some(ids) = &wanted {
-            if !ids.contains(&summary.external_id) {
-                continue;
-            }
+    for (segment, summary) in summaries {
+        if wanted
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&summary.external_id))
+        {
+            continue;
         }
-        let outcome = import_one(&service, &summary, force).await?;
-        outcomes.push(outcome);
+        outcomes.push(import_one(&service, &segment, &summary, force).await?);
     }
     Ok(outcomes)
 }
 
 async fn import_one(
-    service: &Arc<EventService>,
+    service: &EventService,
+    location: &TranscriptSegment,
     summary: &ExternalSessionSummary,
     force: bool,
 ) -> Result<SessionImportOutcome, PylonError> {
-    let root = projects_root()?;
-    let external_id = summary.external_id.clone();
-    let record = tokio::task::spawn_blocking(move || parser().read(&root, &external_id))
-        .await
-        .map_err(|error| PylonError::Protocol(format!("read task failed: {error}")))?
-        .map_err(|error| PylonError::Protocol(format!("external history read: {error}")))?;
-    let events: Vec<(String, std::sync::Arc<serde_json::Value>)> = record
-        .events
-        .into_iter()
-        .map(|event| (event.occurred_at, std::sync::Arc::new(event.payload)))
-        .collect();
-    // force 分叉：#2/#3… 找空 journal；普通导入 owner 无后缀（service 幂等探针
-    // 会拦下已导入会话）。
-    let mut result: Option<ExternalHistoryImportResult> = None;
-    let mut suffixes: Vec<String> = vec![String::new()];
-    if force {
-        suffixes.extend((2..=99).map(|n| format!("#{n}")));
-    }
-    for suffix in &suffixes {
-        let local_session_id = format!("{}:{}{}", summary.agent_id, summary.external_id, suffix);
+    let outcome = |status, imported_event_count| SessionImportOutcome {
+        external_id: summary.external_id.clone(),
+        title: summary.title.clone(),
+        status,
+        imported_event_count,
+    };
+    let mut entries = None;
+    let base = format!("{}:{}", summary.agent_id, summary.external_id);
+    for index in 1..=if force { 99 } else { 1 } {
+        let local_id = if index == 1 {
+            base.clone()
+        } else {
+            format!("{base}#{index}")
+        };
         let owner = DurableSessionOwner::new(
             pylon_canonical_types::EXTERNAL_IMPORT_PROFILE_ID,
             &summary.agent_id,
-            &local_session_id,
+            &local_id,
         );
-        let owner_key = owner
+        let key = owner
             .key()
             .map_err(|error| PylonError::Protocol(format!("owner key: {error}")))?;
-        if service.revision(owner_key).await? > 0 {
+        if service.revision(key).await? > 0 {
+            if force {
+                continue;
+            }
+            return Ok(outcome("already-imported", 0));
+        }
+        if entries.is_none() {
+            let location = location.clone();
+            let id = summary.external_id.clone();
+            let events = tokio::task::spawn_blocking(move || location.read(&id))
+                .await
+                .map_err(|error| PylonError::Protocol(format!("read task failed: {error}")))?
+                .map_err(|error| PylonError::Protocol(format!("external history read: {error}")))?;
+            entries = Some(
+                events
+                    .events
+                    .into_iter()
+                    .map(|e| (e.occurred_at, std::sync::Arc::new(e.payload)))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let events = if force {
+            entries.as_ref().unwrap().clone()
+        } else {
+            entries.take().unwrap()
+        };
+        let result = service
+            .ingest_external_history(owner, summary.external_id.clone(), index > 1, events)
+            .await?;
+        // A concurrent import can claim an empty journal between revision and append.
+        if force && result.status == "already-imported" {
             continue;
         }
-        result = Some(
-            service
-                .ingest_external_history(
-                    owner,
-                    summary.external_id.clone(),
-                    force && !suffix.is_empty(),
-                    events.clone(),
-                )
-                .await?,
-        );
-        break;
+        return Ok(outcome(result.status, result.events.len()));
     }
-    let result = result
-        .ok_or_else(|| PylonError::Protocol("no free journal slot for external import".into()))?;
-    Ok(SessionImportOutcome {
-        external_id: summary.external_id.clone(),
-        title: summary.title.clone(),
-        status: result.status,
-        imported_event_count: result.events.len(),
-    })
+    Err(PylonError::Protocol(
+        "no free journal slot for external import".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unlabeled_transcripts_import_independently_and_preserve_legacy_journal() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("pylon-import-legacy-{}", std::process::id()));
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let first = project.join("one.jsonl");
+        let second = project.join("two.jsonl");
+        let line = br#"{"type":"user","message":{"content":"same opening"}}"#;
+        std::fs::write(&first, line).unwrap();
+        std::fs::write(&second, line).unwrap();
+        let service = EventService::in_memory().unwrap();
+        let old_id = "claude-code#unlabeled-0";
+        let old_owner = DurableSessionOwner::new(
+            pylon_canonical_types::EXTERNAL_IMPORT_PROFILE_ID,
+            "claude-code",
+            format!("claude-code:{old_id}"),
+        );
+        let old_key = old_owner.key().unwrap();
+        service.ingest_external_history(old_owner, old_id.to_owned(), false,
+            vec![("2026-01-01T00:00:00Z".into(), std::sync::Arc::new(serde_json::json!({"update":{"sessionUpdate":"user_message_chunk","content":{"text":"old archive"}}})))]).await.unwrap();
+        let sessions = parser().discover_segments(&root).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_ne!(sessions[0].1.external_id, sessions[1].1.external_id);
+        for (location, summary) in &sessions {
+            assert_eq!(
+                import_one(&service, location, summary, false)
+                    .await
+                    .unwrap()
+                    .status,
+                "imported"
+            );
+            assert_eq!(
+                import_one(&service, location, summary, false)
+                    .await
+                    .unwrap()
+                    .status,
+                "already-imported"
+            );
+        }
+        assert_eq!(service.revision(old_key).await.unwrap(), 1);
+        let first_id = &sessions
+            .iter()
+            .find(|(loc, _)| loc.path() == first)
+            .unwrap()
+            .1
+            .external_id;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first)
+            .unwrap();
+        writeln!(file).unwrap();
+        file.write_all(line).unwrap();
+        drop(file);
+        let rescanned = parser().discover_segments(&root).unwrap();
+        assert_eq!(
+            &rescanned
+                .iter()
+                .find(|(loc, _)| loc.path() == first)
+                .unwrap()
+                .1
+                .external_id,
+            first_id
+        );
+        std::fs::write(
+            &first,
+            br#"{"type":"user","message":{"content":"entirely new file"}}"#,
+        )
+        .unwrap();
+        assert_ne!(
+            &parser()
+                .discover_segments(&root)
+                .unwrap()
+                .iter()
+                .find(|(loc, _)| loc.path() == first)
+                .unwrap()
+                .1
+                .external_id,
+            first_id
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_import_skips_unreadable_source_and_concurrent_forks_keep_both_journals() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("pylon-agent-history/tests/fixtures/basic-conversation");
+        let (path, summary) = parser().discover_segments(&root).unwrap().pop().unwrap();
+        let service = EventService::in_memory().unwrap();
+        let initial = import_one(&service, &path, &summary, false).await.unwrap();
+        assert_eq!(initial.status, "imported");
+        assert!(initial.imported_event_count > 0);
+
+        let dir = std::env::temp_dir().join(format!("pylon-import-repeat-{}", std::process::id()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::copy(path.path(), project.join("copy.jsonl")).unwrap();
+        let (removed, _) = parser().discover_segments(&dir).unwrap().pop().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let repeat = import_one(&service, &removed, &summary, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (repeat.status, repeat.imported_event_count),
+            ("already-imported", 0)
+        );
+
+        let (second, third) = tokio::join!(
+            import_one(&service, &path, &summary, true),
+            import_one(&service, &path, &summary, true)
+        );
+        for result in [second, third] {
+            let result = result.unwrap();
+            assert_eq!(
+                (result.status, result.imported_event_count),
+                ("imported", initial.imported_event_count)
+            );
+        }
+        for suffix in ["", "#2", "#3"] {
+            let key = DurableSessionOwner::new(
+                pylon_canonical_types::EXTERNAL_IMPORT_PROFILE_ID,
+                &summary.agent_id,
+                format!("{}:{}{suffix}", summary.agent_id, summary.external_id),
+            )
+            .key()
+            .unwrap();
+            assert_eq!(
+                service.revision(key).await.unwrap(),
+                initial.imported_event_count as i64
+            );
+        }
+    }
 }

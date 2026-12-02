@@ -270,7 +270,7 @@ export function createCanonicalEventFeed(): CanonicalEventFeed {
         }
         // 与迁移前 processCommittedOrLegacy 同构：投影在 cursor consume 回调内
         // await，保持 per-owner tail 串行（cursor → publish → 投影 → 推进）。
-        await cursor.accept(value, async (event, isCurrentNotification) => {
+        const active = await cursor.accept(value, async (event, isCurrentNotification) => {
           const committedDraftId = frame.payload && typeof frame.payload === 'object'
             ? (frame.payload as { committedDraftId?: unknown }).committedDraftId
             : undefined
@@ -286,7 +286,7 @@ export function createCanonicalEventFeed(): CanonicalEventFeed {
             for (const listener of recoveredRowListeners) listener(event)
           }
         })
-        emitTerminal(frame)
+        if (active) emitTerminal(frame)
       }
       catch (error) {
         // cursor 校验失败 / gap 不可恢复：帧丢弃并上报（与迁移前 handler 的

@@ -25,6 +25,15 @@ import { useWorkspaceStore } from '../../../domains/workspace/workspaceStore.ts'
 import { appClients } from '../../../app/appClients.ts'
 import { runtimeEventClient } from '../../../infrastructure/tauri/runtimeEventClient.ts'
 
+const { checkSearchRow } = vi.hoisted(() => ({ checkSearchRow: vi.fn() }))
+vi.mock('../../../domains/chat/messageSearchIndex.ts', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../domains/chat/messageSearchIndex.ts')>()
+  return { ...original, createSearchValuesMatcher: (query: string) => {
+    const matches = original.createSearchValuesMatcher(query)
+    return (values: readonly unknown[]) => { checkSearchRow(); return matches(values) }
+  } }
+})
+
 const registrations: AsyncDisposable[] = []
 
 const sheet: SheetRecord = {
@@ -129,6 +138,34 @@ describe('ContextPanelHost', () => {
     expect(hostPort.sessionUi.get('search-index', -1)).toBe(0)
     release()
     services.destroy()
+  })
+
+  it('a usage-only notification skips historical search rows; changing one message rechecks only that row', async () => {
+    const services = createPreviewWorkbenchServices()
+    const agentSheet = { ...sheet, kind: 'agent' }
+    const sessionId = 'preview-session'
+    const port = createWorkbenchHostPort({ ...services, suiteId: 'builtin.solid', sheetId: sheet.id, sessionOwnerKey: 'owner', sessionId })
+    const release = publishActiveWorkbenchHostPort(sheet.id, port)
+    try {
+      const initial = port.document.getSnapshot()!
+      services.runtime.replaceDocument(initial, { ownerKey: 'owner', generation: 1 })
+      const base = port.document.getSnapshot()!
+      render(() => <AgentContextPanel sheet={agentSheet} ctx={{ ...ctx, activeSession: sessionId }} />)
+      port.sessionUi.set('search-open', true)
+      fireEvent.input(await screen.findByRole('textbox', { name: '搜索消息' }), { target: { value: 'unique-tail-767' } })
+      expect(checkSearchRow.mock.calls.length).toBeGreaterThan(0)
+      checkSearchRow.mockClear()
+      services.runtime.applyDocument({ ...base, session: { ...base.session, usage: { totalTokens: 99 } } }, { ownerKey: 'owner', generation: 1 })
+      expect(checkSearchRow).not.toHaveBeenCalled()
+      const rows = [...base.messages]
+      rows[rows.length - 1] = { ...rows.at(-1)!, content: 'unique-tail-767' }
+      services.runtime.applyDocument({ ...base, messages: rows }, { ownerKey: 'owner', generation: 1 })
+      expect(checkSearchRow).toHaveBeenCalledTimes(1)
+      expect(screen.getByText('1/1')).toBeInTheDocument()
+    } finally {
+      release()
+      services.destroy()
+    }
   })
 
   it('会话 owner 切换后重新订阅 Host Port namespace，不串搜索状态', async () => {

@@ -103,7 +103,7 @@ fn user_index_names(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn schema_version_is_v18_ordered_trim_baseline() {
+fn schema_version_is_v19_history_owner_baseline() {
     let conn = audit_db();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -112,10 +112,7 @@ fn schema_version_is_v18_ordered_trim_baseline() {
         version, SCHEMA_VERSION,
         "user_version 必须等于 SCHEMA_VERSION"
     );
-    assert_eq!(
-        version, 18,
-        "v18 原位建立裁剪候选键的顺序索引，保留 v15–v17 历史"
-    );
+    assert_eq!(version, 19, "v19 原位恢复唯一历史归属，保留 v15–v18 历史");
 }
 
 #[test]

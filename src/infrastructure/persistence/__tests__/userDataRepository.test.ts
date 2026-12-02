@@ -51,6 +51,23 @@ function sessionsEnvelope(id: string, agentId: string) {
 }
 
 describe('tauriUserDataRepository', () => {
+  it('keeps the previous CAS fence when the view rejects a deletion refresh', async () => {
+    const repo = tauriUserDataRepository()
+    let revision = 1
+    fakeInvoke.register('user_data_load', () => ({ version: 2, revision, payload: sessionsEnvelope('s1', 'agent') }))
+    fakeInvoke.register('user_data_save', args => {
+      if (args.expectedRevision !== revision) throw { code: 'user_data_revision_conflict', message: 'changed' }
+      return { revision: ++revision }
+    })
+    await repo.load('sessions')
+    revision = 3
+    const refresh = repo.load('sessions', () => { throw new Error('stale view') })
+    const save = repo.save('sessions', sessionsEnvelope('old', 'agent'))
+    await expect(refresh).rejects.toThrow('stale view')
+    await expect(save).rejects.toMatchObject({ code: 'user_data_revision_conflict' })
+    expect(revision).toBe(3)
+  })
+
   it('flush 等待在飞/排队写落定（关闭前 flush 语义）', async () => {
     let releaseLoad!: () => void
     const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve })
@@ -128,6 +145,22 @@ describe('tauriUserDataRepository', () => {
     expect(sessions).toEqual([{ id: 's2', agentId: 'vega', name: 'n', source: 's', profileId: 'p1' }])
   })
 
+  it('缺少已归一化的旧 id 时，全量回退仍受同一个 CAS 保护', async () => {
+    fakeInvoke.register('user_data_load', queue({ version: 2, revision: 5, payload: sessionsEnvelope(' s ', 'peri') }))
+    fakeInvoke.register('user_data_save', queue(
+      { reject: { code: 'user_data_not_found', message: 'missing normalized id' } },
+      { revision: 6 },
+    ))
+    const repo = tauriUserDataRepository()
+    const normalized = sessionsEnvelope('s', 'peri')
+    expect(await repo.save('sessions', normalized, normalized.sessions[0])).toBe(6)
+    const calls = fakeInvoke.calls.filter(call => call.cmd === 'user_data_save')
+    expect(calls.map(call => call.args)).toEqual([
+      { key: 'sessions', payload: { replaceSession: normalized.sessions[0] }, expectedRevision: 5 },
+      { key: 'sessions', payload: normalized, expectedRevision: 5 },
+    ])
+  })
+
   it('revision conflict 结构化错误透传 code（旧写不覆盖新写）', async () => {
     const conflict = { code: 'user_data_revision_conflict', message: '用户数据 revision 冲突：期望 1，实际 2' }
     fakeInvoke.register('user_data_load', queue(null))
@@ -190,7 +223,7 @@ describe('tauriUserDataRepository', () => {
     expect((loads[1]!.args as { key: string }).key).toBe('profiles')
   })
 
-  it('I14-W6 CR-007：revision conflict 后刷新 baseline，下一次 save 用新 expected', async () => {
+  it('I14-W6 CR-007：revision conflict 后显式重读 baseline，下一次 save 用新 expected', async () => {
     fakeInvoke.register('user_data_load', queue(
       null,                                     // 首次 baseline load → 无数据
       { version: 1, revision: 5, payload: { version: 1, profiles: [], activeProfileId: '' } },  // 刷新 baseline load
@@ -205,7 +238,8 @@ describe('tauriUserDataRepository', () => {
       (e: unknown) => e,
     )
     expect(error).toMatchObject({ code: 'user_data_revision_conflict' })
-    // 冲突后 baseline 已刷新为 5：下一次 save expected=5
+    await expect(repo.save('profiles', profilesEnvelope('stale'))).rejects.toMatchObject({ code: 'user_data_revision_conflict' })
+    await repo.load('profiles')
     expect(await repo.save('profiles', profilesEnvelope('b'))).toBe(6)
     const saves = fakeInvoke.calls.filter(call => call.cmd === 'user_data_save')
     expect(saves).toHaveLength(2)
@@ -213,29 +247,15 @@ describe('tauriUserDataRepository', () => {
     expect((saves[1]!.args as { expectedRevision: number }).expectedRevision).toBe(5)
   })
 
-  it('revision conflict 后保留同一最新快照，flush 使用刷新后的 baseline 重试', async () => {
-    fakeInvoke.register('user_data_load', queue(
-      null,
-      { version: 1, revision: 5, payload: { version: 1, profiles: [], activeProfileId: '' } },
-    ))
-    fakeInvoke.register('user_data_save', queue(
-      { reject: { code: 'user_data_revision_conflict', message: '冲突' } },
-      { revision: 6 },
-    ))
+  it('load 与紧随其后的 save 各自保留队列位置', async () => {
+    fakeInvoke.register('user_data_load', queue({ version: 1, revision: 5, payload: profilesEnvelope('external') }))
+    fakeInvoke.register('user_data_save', queue({ revision: 6 }))
     const repo = tauriUserDataRepository()
-    const payload = profilesEnvelope('latest')
-    await expect(repo.save('profiles', payload)).rejects.toMatchObject({
-      code: 'user_data_revision_conflict',
-    })
-    await expect(repo.flush()).resolves.toBeUndefined()
-
-    const saves = fakeInvoke.calls.filter(call => call.cmd === 'user_data_save')
-    expect(saves).toHaveLength(2)
-    expect(saves[1]!.args).toMatchObject({
-      key: 'profiles',
-      payload,
-      expectedRevision: 5,
-    })
+    const reading = repo.load('profiles')
+    const saving = repo.save('profiles', profilesEnvelope('new'))
+    expect((await reading)?.revision).toBe(5)
+    expect(await saving).toBe(6)
+    expect(fakeInvoke.calls[1]?.args).toMatchObject({ expectedRevision: 5, payload: profilesEnvelope('new') })
   })
 
   it('权威 load 丢弃失败 pending，后续 flush 不得重放陈旧全量快照', async () => {
@@ -253,6 +273,9 @@ describe('tauriUserDataRepository', () => {
       code: 'user_data_revision_conflict',
     })
 
+    await expect(repo.flush()).rejects.toMatchObject({ code: 'user_data_revision_conflict' })
+    await expect(repo.load('profiles')).rejects.toMatchObject({ code: 'user_data_revision_conflict' })
+    await expect(repo.flush()).rejects.toMatchObject({ code: 'user_data_revision_conflict' })
     const authoritative = await repo.load('profiles')
     expect(authoritative?.payload).toEqual(profilesEnvelope('sqlite'))
     await expect(repo.flush()).resolves.toBeUndefined()

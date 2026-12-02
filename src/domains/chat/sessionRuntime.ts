@@ -1,3 +1,4 @@
+import { sessionHistoryProfileId } from '../session/owner.ts'
 import type { Session } from '../identity/identityStore.ts'
 import type { SessionConfig } from '../runtime/runtimeStore.ts'
 import type { AvailableCommand } from '../../infrastructure/acp/chatContracts'
@@ -89,7 +90,7 @@ export function buildSendMessagePayload({ session, content, persona, attachments
   return {
     // OWNER-02：Session owner 显式 agentId（从 Session 读取，绝不取 activeAgent）。
     agentId: session.agentId,
-    profileId: session.profileId,
+    profileId: sessionHistoryProfileId(session),
     source: session.source,
     content,
     persona,

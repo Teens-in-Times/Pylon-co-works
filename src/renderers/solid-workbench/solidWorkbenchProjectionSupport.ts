@@ -17,7 +17,7 @@ export interface ActivityTimelinePlacement {
   readonly afterMessage: ReadonlyMap<string, readonly WorkbenchActivityNode[]>
 }
 
-export function selectActivityTimelinePlacement(document: WorkbenchDocument | undefined): ActivityTimelinePlacement {
+export function selectActivityTimelinePlacement(document: Pick<WorkbenchDocument, 'activities' | 'messages'> | undefined): ActivityTimelinePlacement {
   if (!document || document.activities.length === 0) return { leading: [], afterMessage: new Map() }
   const leading: WorkbenchActivityNode[] = []
   const afterMessage = new Map<string, WorkbenchActivityNode[]>()

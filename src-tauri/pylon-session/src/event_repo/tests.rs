@@ -964,6 +964,119 @@ mod ordered_rollup {
     }
 
     #[test]
+    fn rollup_mismatch_preserves_sources_for_compact_pages_and_resumes() {
+        let corruptions = [
+            "typed_payload=json_set(typed_payload,'$.segments[0].text','changed')",
+            "typed_payload=json_remove(typed_payload,'$.segments')",
+            "typed_payload=json_set(typed_payload,'$.terminal.eventType','turn.failed')",
+            "typed_payload=json_set(typed_payload,'$.terminal.occurredAt','changed')",
+            "typed_payload=json_set(typed_payload,'$.foldedCount',4)",
+            "typed_payload=json_set(typed_payload,'$.seqStart',2)",
+            "typed_payload=json_set(typed_payload,'$.aggregateKind','other')",
+            "typed_payload=json_set(typed_payload,'$.foldScheme','unknown')",
+            "remote_session_id='wrong-remote'",
+            "client_generation=99",
+            "payload_version=2",
+            "typed_payload='{'",
+        ];
+        for (case, assignment) in corruptions.iter().enumerate() {
+            with_database(&format!("damaged-{case}"), |path| {
+                let repo = EventRepo::open(path).unwrap();
+                let observer = Connection::open(path).unwrap();
+                let owner = DurableSessionOwner::new("p1", "peri", "broken")
+                    .key()
+                    .unwrap();
+                let bad = write_turn(&repo, "broken");
+                let good = write_turn(&repo, "broken");
+                let mut expected = repo.list_events(&owner, None, 6).unwrap().events;
+                expected.retain(|row| matches!(row.sequence, 1 | 2 | 6));
+                expected.sort_by_key(|row| row.sequence);
+                assert_eq!(expected.len(), 3);
+                observer.execute(
+                    &format!("UPDATE canonical_events SET {assignment} WHERE owner_key=?1 AND sequence=3"),
+                    [&owner],
+                ).unwrap();
+                let report = repo.rollup_trim(Some(0)).unwrap();
+                assert_eq!(
+                    (report.mismatch_units, report.remaining_units),
+                    (1, 1),
+                    "{assignment}"
+                );
+                assert_eq!(finished_state(&observer, &bad).as_deref(), Some("mismatch"));
+                drop(repo);
+                let resumed = EventRepo::open(path).unwrap();
+                let report = resumed.rollup_trim(Some(0)).unwrap();
+                assert_eq!((report.trimmed_units, report.remaining_units), (1, 0));
+                assert_eq!(finished_state(&observer, &good).as_deref(), Some("trimmed"));
+                for limit in [1, 2, 50, 100] {
+                    let mut cursor = None;
+                    let mut visible = Vec::new();
+                    loop {
+                        let page = resumed
+                            .load_events_compact_page(&owner, cursor, limit)
+                            .unwrap();
+                        visible.extend(page.events);
+                        let Some(next) = page.next_after_sequence else {
+                            break;
+                        };
+                        assert!(cursor.is_none_or(|last| next > last));
+                        cursor = Some(next);
+                    }
+                    assert_eq!(visible, expected, "{assignment}, page size {limit}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn rollup_first_delta_batch_uses_its_logical_start_and_recovers_legacy_sources() {
+        let repo = repo();
+        let write = |session| {
+            let inputs = [
+                compact_delta("one"),
+                compact_delta("two"),
+                serde_json::json!({"update":{"sessionUpdate":"done"}}),
+            ]
+            .map(|raw| {
+                let mut input = kernel_input(raw);
+                input.owner = DurableSessionOwner::new("p1", "peri", session);
+                input
+            });
+            let events = repo.ingest_kernel_events(inputs.into()).unwrap().events;
+            assert_eq!(events.len(), 3);
+            let unit = &events[2];
+            let typed = unit.typed_payload.as_ref().unwrap();
+            assert_eq!(typed["segments"][0]["seqStart"], 1);
+            assert_eq!(typed["seqStart"], 1);
+            assert_eq!(unit.rollup_seq_start, Some(1));
+            let mut stored = repo.list_events(&unit.owner_key, None, 10).unwrap().events;
+            stored.sort_by_key(|row| row.sequence);
+            (unit.owner_key.clone(), stored)
+        };
+        let (old_owner, mut legacy) = write("a");
+        legacy.pop();
+        let (new_owner, new) = write("b");
+        repo.conn.lock().unwrap().execute(
+            "UPDATE canonical_events SET rollup_seq_start=2, typed_payload=json_set(typed_payload,'$.seqStart',2)
+             WHERE owner_key=?1 AND event_type='turn.unit'", [&old_owner],
+        ).unwrap();
+        let report = repo.rollup_trim(None).unwrap();
+        assert_eq!((report.mismatch_units, report.trimmed_units), (1, 1));
+        assert_eq!(
+            repo.load_events_compact_page(&old_owner, None, 100)
+                .unwrap()
+                .events,
+            legacy
+        );
+        assert_eq!(
+            repo.load_events_compact_page(&new_owner, None, 100)
+                .unwrap()
+                .events,
+            new[2..]
+        );
+    }
+
+    #[test]
     fn waiting_writers_choose_the_current_head_without_duplicate_work() {
         with_database("competing", |path| {
             let writer = EventRepo::open(path).unwrap();
@@ -2454,6 +2567,12 @@ fn paging_queries_use_primary_key_range_seek_and_span_index() {
         spans.contains("idx_canonical_events_rollup_spans"),
         "compact 跨度查询必须走 #664 覆盖索引，实际 plan: {spans}"
     );
+    for plan in [&metadata, &spans] {
+        assert!(
+            plan.contains("owner_key=? AND unit_event_id=?"),
+            "mismatch 判定须按账本主键 seek: {plan}"
+        );
+    }
 }
 
 #[test]

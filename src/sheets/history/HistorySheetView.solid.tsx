@@ -155,6 +155,7 @@ export default function HistorySheetView(props: HistorySheetViewProps) {
       },
     )
     if (!result.ok) {
+      if (result.kind === 'superseded') return
       // Owner-switch transport failures are already recorded in the central
       // tray by createStandardSwitchAgent. Keep a quiet contextual status;
       // ownership/validation facts remain assertive and actionable here.

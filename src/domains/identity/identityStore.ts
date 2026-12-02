@@ -28,7 +28,6 @@ export { IDENTITY_CACHE_META_KEY } from './identityPersistence.ts'
 /** 等待全部身份写穿链落定（关闭前 flush / 测试收敛）；经后端写穿端口（装配后生效）。 */
 export const flushIdentityBackend = (): Promise<void> => identityBackendSync().flushIdentityBackend()
 /** 删除会话等外部后端事务完成后，刷新 sessions revision baseline。 */
-export const refreshSessionsBackend = (): Promise<void> => identityBackendSync().refreshSessionsBackend()
 
 /**
  * identityStore — 身份与会话状态域（阶段 1：store 按域拆分）。
@@ -51,7 +50,7 @@ export const refreshSessionsBackend = (): Promise<void> => identityBackendSync()
 const accessor: IdentityStoreAccessor = {
   get: () => useIdentityStore.getState() as IdentityStoreState,
   set: patch => { useIdentityStore.setState(patch as never) },
-  syncToBackend: (domains?: Array<'profiles' | 'sessions'>) => { identityBackendSync().syncIdentityToBackend(domains) },
+  syncToBackend: (domains, changedSessionId) => { identityBackendSync().syncIdentityToBackend(domains, changedSessionId) },
 }
 
 const identityKernel = createSolidStoreKernel<IdentityStoreState>({

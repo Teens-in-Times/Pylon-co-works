@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup } from '@solidjs/testing-library'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { selectActivityTimelinePlacement } from '../solidWorkbenchProjectionSupport.ts'
+import { buildCanonicalToolConnectorEdges } from '../toolConnectorProjection.ts'
 import { mountSolidWorkbench } from '../mountSolidWorkbench.solid.tsx'
 import { createPreviewWorkbenchServices } from '../preview/previewWorkbenchServices.ts'
 import { createWorkbenchEnvelope, type WorkbenchEventEnvelope } from '../../../domains/workbench/events/workbenchEventSchema.ts'
@@ -21,6 +23,15 @@ const harness = vi.hoisted(() => ({
   publications: [] as WorkbenchRuntimeSnapshot[],
   publishSpies: [] as Array<ReturnType<typeof vi.fn>>,
 }))
+
+vi.mock('../solidWorkbenchProjectionSupport.ts', async importOriginal => {
+  const original = await importOriginal<typeof import('../solidWorkbenchProjectionSupport.ts')>()
+  return { ...original, selectActivityTimelinePlacement: vi.fn(original.selectActivityTimelinePlacement) }
+})
+vi.mock('../toolConnectorProjection.ts', async importOriginal => {
+  const original = await importOriginal<typeof import('../toolConnectorProjection.ts')>()
+  return { ...original, buildCanonicalToolConnectorEdges: vi.fn(original.buildCanonicalToolConnectorEdges) }
+})
 
 vi.mock('../streamingDisplayScheduler.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../streamingDisplayScheduler.ts')>()
@@ -89,6 +100,32 @@ describe('mountSolidWorkbench display gate（P57 S2-R1d 第一步）', () => {
       }
 
       expect(harness.publishSpies[0]!.mock.calls.length).toBe(baseline)
+    } finally {
+      lifecycle.destroy()
+      host.remove()
+      services.destroy()
+    }
+  })
+
+  it('publishes changing token counts without rebuilding placement or canonical connector edges', () => {
+    const services = createPreviewWorkbenchServices()
+    const host = document.createElement('div')
+    document.body.append(host)
+    const lifecycle = mountSolidWorkbench({ host, input: { sheetId: 'a', sessionId: 'preview-session', preview: true }, services })
+    try {
+      const initial = services.runtime.getSnapshot().document!
+      services.runtime.replaceDocument(initial, { ownerKey: 'preview', generation: 1 })
+      const base = services.runtime.getSnapshot().document!
+      expect(vi.mocked(selectActivityTimelinePlacement)).toHaveBeenCalled()
+      vi.mocked(selectActivityTimelinePlacement).mockClear()
+      vi.mocked(buildCanonicalToolConnectorEdges).mockClear()
+      harness.publishSpies[0]!.mockClear()
+      for (let tick = 1; tick <= 32; tick++) {
+        services.runtime.applyDocument({ ...base, session: { ...base.session, usage: { totalTokens: tick } } }, { ownerKey: 'preview', generation: 1 })
+      }
+      expect(harness.publishSpies[0]).toHaveBeenCalledTimes(32)
+      expect(selectActivityTimelinePlacement).not.toHaveBeenCalled()
+      expect(buildCanonicalToolConnectorEdges).not.toHaveBeenCalled()
     } finally {
       lifecycle.destroy()
       host.remove()

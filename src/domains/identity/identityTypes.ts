@@ -27,6 +27,8 @@ export interface Session {
   name: string
   source: string
   profileId: string
+  /** Original canonical journal owner after a profile rebind. */
+  historyProfileId?: string
   createdAt: number
   lastActiveAt: number
   /** Timestamp of the most recent assistant reply (display semantics). */

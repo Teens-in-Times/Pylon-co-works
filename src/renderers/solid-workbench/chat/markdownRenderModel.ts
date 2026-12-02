@@ -25,30 +25,32 @@ export interface MarkdownText {
   value: string
 }
 
-const renderModelCache = new Map<string, Promise<MarkdownRoot>>()
-/**
- * P57 S3-A11 / #208：LRU 曾经是「128 条」——条数预算与文本长度脱钩，长会话里几千行互相淘汰，
- * 于是**每次文档重建（bind/refresh/终态刷新）都把可见行重新解析一遍**。实机读数：单会话
- * `parsed=23689` 次而可见行只有约一千，均值 ~12ms/次 ⇒ 长思考要几分钟才渲染完整。
- *
- * 改为**按字符预算**（键长即文本长度）：预算内的模型跨重建复用，超预算才淘汰最旧的。
- * 2,000,000 字符 ≈ 覆盖本机会话全部可见正文（thinking 538k + text 8k）仍有余量。
- */
-const MAX_CACHE_CHARS = 2_000_000
-let cachedChars = 0
+interface CacheEntry {
+  pending: Promise<MarkdownRoot>
+  model?: MarkdownRoot
+  weight: number
+}
+
+// Keep the plain-text budget of #208. Dense markup also retains objects, child
+// arrays and properties: charge each normalized node 64 UTF-16 code units.
+const MAX_MODEL_WEIGHT = 2_000_000
+const WEIGHT_PER_NODE = 64
+const renderModelCache = new Map<string, CacheEntry>()
+let cachedWeight = 0
 let cacheGeneration = 0
 
-/**
- * #212：**已结算**的模型副本，供渲染层同步取用。
- *
- * LRU 存的是 Promise，缓存命中也要等一个微任务；那一个微任务里 `<Show>` 会先渲染骨架
- * （`.term-md-skeleton`，只占 1em），解析结果落地后整块撑到真高——历史行因此有一次
- * 「1 行 → 真高」的高度跳变。命中已结算模型时同步渲染就完全没有这一次跳变。
- *
- * 生命周期与 `renderModelCache` 严格同步：同一处写入、同一处淘汰、同一处清空，
- * 只保存非跳过（≠ `SKIPPED_MARKDOWN_ROOT`）的结果。
- */
-const settledModels = new Map<string, MarkdownRoot>()
+function removeCachedModel(markdown: string, entry: CacheEntry): void {
+  renderModelCache.delete(markdown)
+  cachedWeight -= entry.weight
+}
+
+function trimModelCache(): void {
+  while (cachedWeight > MAX_MODEL_WEIGHT) {
+    const oldest = renderModelCache.entries().next().value
+    if (!oldest) break
+    removeCachedModel(...oldest)
+  }
+}
 
 /** 被取代而跳过解析时返回的空模型：调用方必然丢弃它，因此内容不参与渲染。 */
 const SKIPPED_MARKDOWN_ROOT: MarkdownRoot = { type: 'root', children: [] }
@@ -97,7 +99,7 @@ export function getMarkdownRenderModel(
     renderModelCache.delete(markdown)
     renderModelCache.set(markdown, cached)
     noteMarkdownParseCacheHit()
-    return cached
+    return cached.pending
   }
 
   // #150：增长尾块的纯文本追加直接拼接到上一模型，不跑解析器（判据见 graftMarkdownModel）。
@@ -109,33 +111,29 @@ export function getMarkdownRenderModel(
     }
   }
 
-  const pending = buildMarkdownRenderModel(markdown, options.isCurrent)
+  const stats = { nodes: 1 }
+  const pending = buildMarkdownRenderModel(markdown, options.isCurrent, stats)
   if (options.cache !== false) {
-    renderModelCache.set(markdown, pending)
-    cachedChars += markdown.length
-    while (cachedChars > MAX_CACHE_CHARS) {
-      const oldest = renderModelCache.keys().next().value
-      if (oldest === undefined) break
-      renderModelCache.delete(oldest)
-      settledModels.delete(oldest)
-      cachedChars -= oldest.length
-    }
-    // 跳过（哨兵）的结果不得留在缓存里：它不含任何内容，留着会让同文本的其他行渲染成空。
-    // 按身份撤销，避免误删后来者写入的同名条目。
-    pending.then(
-      model => {
-        if (model === SKIPPED_MARKDOWN_ROOT) {
-          if (renderModelCache.get(markdown) === pending) {
-            renderModelCache.delete(markdown)
-            cachedChars -= markdown.length
-          }
-          return
-        }
-        // #212：只在仍是当前条目时登记已结算模型（被后来者顶掉的旧结果不得复用）。
-        if (renderModelCache.get(markdown) === pending) settledModels.set(markdown, model)
-      },
-      () => {},
-    )
+    if (markdown.length > MAX_MODEL_WEIGHT) return pending
+    const entry: CacheEntry = { pending, weight: markdown.length }
+    renderModelCache.set(markdown, entry)
+    cachedWeight += entry.weight
+    trimModelCache()
+    pending.then(model => {
+      // A cleared/evicted operation can settle after a new request for the same key.
+      if (renderModelCache.get(markdown) !== entry) return
+      const nodeWeight = stats.nodes * WEIGHT_PER_NODE
+      if (model === SKIPPED_MARKDOWN_ROOT || entry.weight + nodeWeight > MAX_MODEL_WEIGHT) {
+        removeCachedModel(markdown, entry)
+        return
+      }
+      entry.weight += nodeWeight
+      cachedWeight += nodeWeight
+      entry.model = model
+      trimModelCache()
+    }, () => {
+      if (renderModelCache.get(markdown) === entry) removeCachedModel(markdown, entry)
+    })
   } else if (options.incremental !== false) {
     // A parse can settle after its workbench has been closed.
     const generation = cacheGeneration
@@ -150,8 +148,7 @@ export function getMarkdownRenderModel(
 export function clearMarkdownRenderModelCache(): void {
   cacheGeneration++
   renderModelCache.clear()
-  cachedChars = 0
-  settledModels.clear()
+  cachedWeight = 0
   graftBases.clear()
   graftBaseChars = 0
 }
@@ -163,7 +160,7 @@ export function clearMarkdownRenderModelCache(): void {
  * （P57 S3-A11），不得因同文本曾在别处解析过就复用。
  */
 export function peekMarkdownRenderModel(markdown: string): MarkdownRoot | undefined {
-  return settledModels.get(normalizeUnpairedSurrogates(markdown))
+  return renderModelCache.get(normalizeUnpairedSurrogates(markdown))?.model
 }
 
 /**
@@ -497,7 +494,8 @@ function replaceAt(
 
 async function buildMarkdownRenderModel(
   markdown: string,
-  isCurrent?: () => boolean,
+  isCurrent: (() => boolean) | undefined,
+  stats: { nodes: number },
 ): Promise<MarkdownRoot> {
   // #148：已被取代的请求，其结果必被调用方丢弃（`createResource` 只在 `pr === p` 时提交），
   // 这里让出一次微任务再复查判据——一 tick 内多次发布（token 级切片、终态重发、resume）时，
@@ -521,36 +519,42 @@ async function buildMarkdownRenderModel(
 
   // 只读成本读数（#148）：只算解析器内耗时，不含模块装载——它是「长单块是否值得进一步优化」的判据。
   const startedAt = performance.now()
-  const model = normalizeRoot(parseMarkdown(markdown))
+  const model = normalizeRoot(parseMarkdown(markdown), stats)
   noteMarkdownParseDone({ durationMs: performance.now() - startedAt, textLength: markdown.length })
   return model
 }
 
-function normalizeRoot(value: unknown): MarkdownRoot {
+function normalizeRoot(value: unknown, stats: { nodes: number }): MarkdownRoot {
   if (!isRecord(value) || value.type !== 'root') return { type: 'root', children: [] }
   return {
     type: 'root',
-    children: normalizeChildren(value.children),
+    children: normalizeChildren(value.children, stats),
   }
 }
 
-function normalizeChildren(value: unknown): readonly MarkdownRenderNode[] {
+function normalizeChildren(value: unknown, stats: { nodes: number }): readonly MarkdownRenderNode[] {
   if (!Array.isArray(value)) return []
-  return value.flatMap(normalizeNode)
+  const children: MarkdownRenderNode[] = []
+  for (const raw of value) {
+    const child = normalizeNode(raw, stats)
+    if (child) children.push(child)
+  }
+  stats.nodes += children.length
+  return children
 }
 
-function normalizeNode(value: unknown): MarkdownRenderNode[] {
-  if (!isRecord(value)) return []
+function normalizeNode(value: unknown, stats: { nodes: number }): MarkdownRenderNode | undefined {
+  if (!isRecord(value)) return
   if (value.type === 'text') {
-    return [{ type: 'text', value: typeof value.value === 'string' ? value.value : '' }]
+    return { type: 'text', value: typeof value.value === 'string' ? value.value : '' }
   }
-  if (value.type !== 'element' || typeof value.tagName !== 'string') return []
-  return [{
+  if (value.type !== 'element' || typeof value.tagName !== 'string') return
+  return {
     type: 'element',
     tagName: value.tagName,
     properties: normalizeProperties(value.properties),
-    children: normalizeChildren(value.children),
-  }]
+    children: normalizeChildren(value.children, stats),
+  }
 }
 
 /**

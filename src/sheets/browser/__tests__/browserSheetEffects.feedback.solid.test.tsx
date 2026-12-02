@@ -62,7 +62,7 @@ function mountEffects(options: { isActive: boolean | undefined; phase?: BrowserS
       browserPreview: false, browserRuntimeAvailable: true,
       ctx, snapshot, activeTool, modalOverlayOpen: overlayOpen,
       viewportRef: { current: viewport },
-      applySnapshot: next => setSnapshot({ ...next }), setSnapshot, setPreviewRevision,
+      applySnapshot: next => setSnapshot({ ...next }), updateSnapshot: setSnapshot, setPreviewRevision,
       syncBounds, inspectPage, recordCurrentPage: vi.fn(), setAddress: vi.fn(),
       navigateTo: vi.fn(), tabCommand: vi.fn(), notifyPageChanged: vi.fn(),
     })

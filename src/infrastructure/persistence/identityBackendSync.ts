@@ -60,6 +60,7 @@ export function createIdentityBackendSync(host: IdentityBackendSyncHost, contrac
   const { updateCacheMeta } = contracts
   const syncIdentityToBackend = (
     domains: Array<keyof IdentityPersistenceState> = ['profiles', 'sessions'],
+    changedSessionId?: string,
   ): void => {
     if (!userDataRepository) return
     const state = host.getState()
@@ -95,9 +96,9 @@ export function createIdentityBackendSync(host: IdentityBackendSyncHost, contrac
       updateCacheMeta('sessions', 'pending')
       void userDataRepository.save('sessions', {
         version: contracts.sessionSchemaVersion,
-        sessions: [...state.sessions, ...unresolved],
+        sessions: unresolved.length ? [...state.sessions, ...unresolved] : state.sessions,
         turns: state.turns,
-      }).then((revision) => {
+      }, changedSessionId ? state.sessions.find(session => session.id === changedSessionId) : undefined).then((revision) => {
         updateCacheMeta('sessions', 'clean', revision)
         host.setState(current => ({
           lastPersistError: current.identityPersistence.profiles === 'degraded-readonly' ? current.lastPersistError : null,
@@ -114,7 +115,9 @@ export function createIdentityBackendSync(host: IdentityBackendSyncHost, contrac
     syncIdentityToBackend,
     /** browser 模式 no-op； hydrateFromLocal 等路径的写穿是 fire-and-forget，调用方需要
      * 确定性落库时显式 flush。 */
-    flushIdentityBackend: async () => { await userDataRepository?.flush() },
-    refreshSessionsBackend: async () => { await userDataRepository?.load('sessions') },
+    flushIdentityBackend: async () => {
+      await Promise.resolve()
+      await userDataRepository?.flush()
+    },
   }
 }

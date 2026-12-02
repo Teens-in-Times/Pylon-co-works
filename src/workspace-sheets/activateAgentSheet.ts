@@ -1,14 +1,14 @@
 import { appClients } from '../app/appClients.ts'
-import { switchAgentTransaction } from '../application/transactions/switchAgentTransaction'
+import { hasPendingAgentSwitch, isCurrentAgentIntent, selectAgentIntent, switchAgentTransaction } from '../application/transactions/switchAgentTransaction'
 import { useIdentityStore } from '../domains/identity/identityStore'
 import { useRuntimeStore } from '../domains/runtime/runtimeStore'
 import { reportRuntimeError, resolveRuntimeErrors } from '../app/runtimeError'
 
-const pendingActivations = new Map<string, Promise<boolean>>()
+let pendingActivation: { intent: ReturnType<typeof selectAgentIntent>; result: Promise<boolean> } | undefined
 
 /** A selected configuration is not proof that its Agent process has started. */
 export function isAgentSheetRuntimeReady(agentId: string): boolean {
-  return useIdentityStore.getState().activeAgent === agentId
+  return !hasPendingAgentSwitch() && useIdentityStore.getState().activeAgent === agentId
     && useRuntimeStore.getState().agentStatuses[agentId]?.status === 'connected'
 }
 
@@ -19,22 +19,22 @@ export async function activateAgentSheet(
   onActivated: () => void,
   options?: { silent?: boolean },
 ): Promise<boolean> {
+  const intent = selectAgentIntent(agentId)
   if (isAgentSheetRuntimeReady(agentId)) {
     onActivated()
     return true
   }
-  let activation = pendingActivations.get(agentId)
-  if (!activation) {
-    activation = startAgentRuntime(agentId, agentName, options)
-    pendingActivations.set(agentId, activation)
+  if (pendingActivation?.intent !== intent) {
+    pendingActivation = { intent, result: startAgentRuntime(agentId, agentName, options) }
   }
+  const activation = pendingActivation
   try {
-    const activated = await activation
-    if (!activated || useIdentityStore.getState().activeAgent !== agentId) return false
+    const activated = await activation.result
+    if (!activated || !isCurrentAgentIntent(intent) || useIdentityStore.getState().activeAgent !== agentId) return false
     onActivated()
     return true
   } finally {
-    if (pendingActivations.get(agentId) === activation) pendingActivations.delete(agentId)
+    if (pendingActivation === activation) pendingActivation = undefined
   }
 }
 

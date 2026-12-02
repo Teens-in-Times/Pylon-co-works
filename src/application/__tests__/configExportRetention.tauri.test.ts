@@ -64,7 +64,7 @@ describe('I13-W6 Tauri 导出聚合保留策略', () => {
 
   it('后端无策略 → 不写入 data（localStorage 无该 key 则缺省）', async () => {
     fakeInvoke.register('retention_policy_get', () => null)
-    const json = await buildExportPayloadAsync(memoryStorage(), {
+    const json = await buildExportPayloadAsync(memoryStorage({ 'pylon-window-size': '{"width":800}' }), {
       loadProfiles: async () => null,
       loadSessions: async () => null,
       loadRetention: async () => {

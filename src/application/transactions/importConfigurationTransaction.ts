@@ -5,7 +5,7 @@
  * 统一 rehydrate（profiles/sessions/workspace，不允许多组件各自 reload）→
  * 失败回滚恢复旧值。返回导入成功的 key 列表。
  */
-import { CONFIG_STORAGE_KEYS, type ImportPreflight } from '../configExportImport'
+import { type ImportPreflight } from '../configExportImport'
 import type { TransactionResult } from './transactionResult'
 
 interface StorageLike {
@@ -17,7 +17,7 @@ interface StorageLike {
 export interface ImportConfigurationDeps {
   storage: StorageLike
   preflight: (json: string) => ImportPreflight
-  rehydrate: () => void
+  rehydrate: (keys: string[]) => void | Promise<void>
   reportError: (action: string, error: unknown) => void
 }
 
@@ -30,7 +30,7 @@ export async function importConfigurationTransaction(
 
   // 备份现有白名单 key
   const backup: Record<string, string> = {}
-  for (const key of CONFIG_STORAGE_KEYS) {
+  for (const key of preflight.keys) {
     const raw = deps.storage.getItem(key)
     if (raw !== null) backup[key] = raw
   }
@@ -53,7 +53,7 @@ export async function importConfigurationTransaction(
 
   // 统一 rehydrate（不允许多个组件各自 reload）
   try {
-    deps.rehydrate()
+    await deps.rehydrate(preflight.keys)
   } catch (error) {
     deps.reportError('导入配置', error)
     return { ok: false, kind: 'mismatch', message: '配置已写入但刷新状态失败', cause: error }

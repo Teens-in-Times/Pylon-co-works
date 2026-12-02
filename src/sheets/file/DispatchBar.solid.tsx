@@ -1,4 +1,5 @@
 /** @jsxImportSource solid-js */
+import { sessionHistoryProfileId } from '../../domains/session/owner.ts'
 import { createMemo, createSignal, Show } from 'solid-js'
 import { appClients } from '../../app/appClients.ts'
 import { createZustandSignal } from '../../infrastructure/state/solidStoreBridge.ts'
@@ -67,7 +68,7 @@ export default function DispatchBar(props: DispatchBarProps) {
       truncated: false,
     })
     try {
-      await appClients.chat.sendMessage({ agentId: ownerSession.agentId, profileId: ownerSession.profileId, source: props.targetSource, content: message, persona: '', sessionPrompt: '', attachments: [] })
+      await appClients.chat.sendMessage({ agentId: ownerSession.agentId, profileId: sessionHistoryProfileId(ownerSession), source: props.targetSource, content: message, persona: '', sessionPrompt: '', attachments: [] })
       // invoke 已发出（同步创建成功即清）——不等 resolve，保留选区
       props.onInstructionChange('')
     } catch (err) {

@@ -1417,147 +1417,132 @@ fn setup_spawn_default_agent_connect(app: &tauri::App, default_runtime_connectin
 /// 阶段 13：gateway ingest handler（B10.3）：平台消息 → 绑定/默认 agent runtime → 发送。
 /// 平台消息路由不切换 GUI active agent；目标 agent 未连接时懒启动
 /// （announce=false，不广播 GUI 状态）。
-fn setup_install_gateway_ingest_handler(app: &tauri::App) {
+fn setup_install_gateway_ingest_handler<R: tauri::Runtime>(app: &tauri::App<R>) {
     let app_handle = app.handle().clone();
-    let main_webview = app.get_webview_window("main");
-    let main_window = main_webview.as_ref().map(|w| w.as_ref().window());
-    let state = app.state::<AppState>();
-    state
+    app.state::<AppState>()
         .gateway
-        .set_ingest_handler(Arc::new(move |resolved: &gateway::ResolvedIngest| {
+        .set_ingest_handler(Arc::new(move |resolved| {
             let app = app_handle.clone();
-            let webview = main_webview.clone();
-            let window = main_window.clone();
             let resolved = resolved.clone();
             tokio::spawn(async move {
                 let state = app.state::<AppState>();
-                // I12-W4：route 绑定强制（决策纯函数 resolve_ingest_agent，
-                // 正反用例见 route.rs 测试）——instance-bound route 必须指向
-                // 已连接实例：InstanceMissing/InstanceNotConnected → 显式错误
-                // + 丢弃，**禁止 fallback 到 active agent**（来源实例不可用却
-                // 按默认 agent 路由会造成错位回复）。Unbound（legacy 无
-                // instance_id）与无 binding 保持旧 fallback 行为（D-04）。
-                let binding_ref = resolved.binding.as_ref();
-                let bound_instance_id = binding_ref.and_then(|b| b.instance_id.as_deref());
-                let instance_status = match bound_instance_id {
-                    Some(instance_id) => {
-                        state.inner().gateway_instances.status_of(instance_id).await
-                    }
-                    None => None,
-                };
-                let active_agent = state
-                    .inner()
-                    .config.active_agent
-                    .lock()
-                    .map(|v| v.clone())
-                    .unwrap_or_default();
-                // I12 W9：unbound_policy 传入决策（reject 时无 binding 消息显式拒绝，
-                // 记录最小元数据，不进入 agent）
-                let unbound_policy = state.inner().gateway.unbound_policy();
-                let agent_id = match crate::gateway::route::resolve_ingest_agent(
-                    binding_ref,
-                    instance_status,
-                    &active_agent,
-                    unbound_policy,
-                ) {
-                    Ok(id) => id,
-                    Err(reason) => {
-                        tracing::error!(
-                            "gateway ingest 拒绝：route {} 绑定实例 {} 状态不可用（{:?}），禁止 fallback",
-                            resolved.source,
-                            bound_instance_id.unwrap_or(""),
-                            reason
-                        );
-                        return;
-                    }
-                };
-                if agent_id.is_empty() {
-                    tracing::warn!(
-                        "gateway ingest 无路由目标（未绑定且无 active agent）: {}",
-                        resolved.source
-                    );
-                    return;
-                }
-                // #706：绑定目标必须存在于 agents 注册表（判定见
-                // `ingest_agent_registered`）——未知 id 拒绝路由。
-                if !ingest_agent_registered(&state.inner().config.agents, &agent_id) {
-                    tracing::error!(
-                        agent_id = %agent_id,
-                        source = %resolved.source,
-                        "gateway ingest 拒绝：绑定目标 agent 不在注册表，不创建幽灵 runtime"
-                    );
-                    return;
-                }
-                let runtime = state.inner().runtimes.get_or_create(&agent_id);
-                if let Some(webview) = webview.as_ref() {
-                    if let Err(error) = state
-                        .inner()
-                        .ensure_runtime_ready(&runtime, &agent_id, &webview.as_ref().window())
-                        .await
-                    {
-                        tracing::warn!("gateway ingest 目标 agent 连接失败 ({agent_id}): {error}");
-                        return;
-                    }
-                }
-                // P1-1：平台路由绑定 agent ≠ GUI active agent 时会话 cwd 必须用
-                // 绑定 agent 的 cwd（而非 active agent）；无绑定 agent 定义时回退 None。
-                let agent_cwd = state
-                    .inner()
-                    .config.agents
-                    .lock()
-                    .ok()
-                    .and_then(|agents| agents.get(&agent_id).cloned())
-                    .and_then(|agent| agent.cwd);
-                // G2-05：PromptContext 构造（source 需 clone——失败回滚仍用）
-                // P55-D1 #3：message.received 钩子缝（spawn 内可安全挂起，
-                // 不在 dispatcher 主循环）。gate → 丢弃（helper 已对齐
-                // 既有失败路径的 rollback_seen 语义）；transform → 改写
-                // content 后继续；超时/桥未就绪 → 原文放行（fail-open）。
-                let content = match crate::hook_bridge::message_received_hook_outcome(
-                    state.inner(),
-                    window.as_ref(),
-                    &resolved,
-                )
-                .await
-                {
-                    crate::hook_bridge::MessageReceivedDecision::Continue { content } => content,
-                    crate::hook_bridge::MessageReceivedDecision::Drop => return,
-                };
-                if let Err(error) = send_prompt_core(
-                    state.inner(),
-                    &runtime,
-                    window.as_ref(),
-                    &state.gateway,
-                    &crate::session::PromptContext {
-                        source: resolved.source.clone(),
-                        profile_id: None,
-                        content,
-                        persona: String::new(),
-                        session_prompt: None,
-                        attachments: None,
-                        mcp_servers: None,
-                        cwd: agent_cwd,
-                        known_peri_id: None,
-                    },
-                )
-                .await
-                {
-                    tracing::warn!("gateway ingest 发送失败 ({}): {error}", resolved.source);
-                    // C14：发送失败回滚去重 seen——故障期消息不占去重窗口，
-                    // resume 重放可重新 ingest（防故障期消息永久丢失）。
-                    // 经 PlatformAdapter::rollback_seen（trait 默认空实现，
-                    // QQ 适配器覆盖为 dedup 回滚；未注册适配器时无操作）。
-                    // G4 §3-9（C5）：统一入口 adapter_for_source（空 key 返回
-                    // None，与旧 platform_key 判空等价；接入 wechat 等新平台
-                    // 自动生效，未注册适配器无操作）。
-                    if let Some(msg_id) = resolved.msg_id.as_deref() {
-                        if let Some(adapter) = state.gateway.adapter_for_source(&resolved.source) {
-                            adapter.rollback_seen(msg_id);
-                        }
-                    }
-                }
+                let window = app.get_webview_window("main").map(|w| w.as_ref().window());
+                dispatch_gateway_ingest(&state, window.as_ref(), &resolved).await;
             });
         }));
+}
+
+async fn dispatch_gateway_ingest<R: tauri::Runtime>(
+    state: &AppState,
+    window: Option<&tauri::Window<R>>,
+    resolved: &gateway::ResolvedIngest,
+) {
+    // I12-W4：route 绑定强制（决策纯函数 resolve_ingest_agent，
+    // 正反用例见 route.rs 测试）——instance-bound route 必须指向
+    // 已连接实例：InstanceMissing/InstanceNotConnected → 显式错误
+    // + 丢弃，**禁止 fallback 到 active agent**（来源实例不可用却
+    // 按默认 agent 路由会造成错位回复）。Unbound（legacy 无
+    // instance_id）与无 binding 保持旧 fallback 行为（D-04）。
+    let binding_ref = resolved.binding.as_ref();
+    let bound_instance_id = binding_ref.and_then(|b| b.instance_id.as_deref());
+    let instance_status = match bound_instance_id {
+        Some(instance_id) => state.gateway_instances.status_of(instance_id).await,
+        None => None,
+    };
+    let active_agent = state
+        .config
+        .active_agent
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    // I12 W9：unbound_policy 传入决策（reject 时无 binding 消息显式拒绝，
+    // 记录最小元数据，不进入 agent）
+    let unbound_policy = state.gateway.unbound_policy();
+    let agent_id = match crate::gateway::route::resolve_ingest_agent(
+        binding_ref,
+        instance_status,
+        &active_agent,
+        unbound_policy,
+    ) {
+        Ok(id) => id,
+        Err(reason) => {
+            tracing::error!(
+                "gateway ingest 拒绝：route {} 绑定实例 {} 状态不可用（{:?}），禁止 fallback",
+                resolved.source,
+                bound_instance_id.unwrap_or(""),
+                reason
+            );
+            return;
+        }
+    };
+    if agent_id.is_empty() {
+        tracing::warn!(
+            "gateway ingest 无路由目标（未绑定且无 active agent）: {}",
+            resolved.source
+        );
+        return;
+    }
+    // #706：绑定目标必须存在于 agents 注册表（判定见
+    // `ingest_agent_registered`）——未知 id 拒绝路由。
+    if !ingest_agent_registered(&state.config.agents, &agent_id) {
+        tracing::error!(
+            agent_id = %agent_id,
+            source = %resolved.source,
+            "gateway ingest 拒绝：绑定目标 agent 不在注册表，不创建幽灵 runtime"
+        );
+        return;
+    }
+    let runtime = state.runtimes.get_or_create(&agent_id);
+    if let Err(error) = state
+        .ensure_runtime_ready(&runtime, &agent_id, window)
+        .await
+    {
+        tracing::warn!("gateway ingest 目标 agent 连接失败 ({agent_id}): {error}");
+        state.gateway.rollback_ingest_seen(resolved);
+        return;
+    }
+    // P1-1：平台路由绑定 agent ≠ GUI active agent 时会话 cwd 必须用
+    // 绑定 agent 的 cwd（而非 active agent）；无绑定 agent 定义时回退 None。
+    let agent_cwd = state
+        .config
+        .agents
+        .lock()
+        .ok()
+        .and_then(|agents| agents.get(&agent_id).cloned())
+        .and_then(|agent| agent.cwd);
+    // G2-05：PromptContext 构造（source 需 clone——失败回滚仍用）
+    // P55-D1 #3：message.received 钩子缝（spawn 内可安全挂起，
+    // 不在 dispatcher 主循环）。gate → 丢弃（helper 已对齐
+    // 既有失败路径的 rollback_seen 语义）；transform → 改写
+    // content 后继续；超时/桥未就绪 → 原文放行（fail-open）。
+    let content =
+        match crate::hook_bridge::message_received_hook_outcome(state, window, resolved).await {
+            crate::hook_bridge::MessageReceivedDecision::Continue { content } => content,
+            crate::hook_bridge::MessageReceivedDecision::Drop => return,
+        };
+    if let Err(error) = send_prompt_core(
+        state,
+        &runtime,
+        window,
+        &state.gateway,
+        &crate::session::PromptContext {
+            origin: crate::session::PromptOrigin::Gateway,
+            source: resolved.source.clone(),
+            profile_id: None,
+            content,
+            persona: String::new(),
+            session_prompt: None,
+            attachments: None,
+            mcp_servers: None,
+            cwd: agent_cwd,
+            known_peri_id: None,
+        },
+    )
+    .await
+    {
+        tracing::warn!("gateway ingest 发送失败 ({}): {error}", resolved.source);
+        state.gateway.rollback_ingest_seen(resolved);
+    }
 }
 
 /// 阶段 14：会话过期 watcher（B10.3b）：每 60s 检查所有 runtime 的平台会话，

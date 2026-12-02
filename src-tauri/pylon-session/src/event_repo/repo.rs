@@ -12,10 +12,10 @@ use super::fold::{
     MAX_FOLDED_CHUNKS, MAX_FOLD_BYTES,
 };
 use super::normalize::{normalize_kernel_event, now_millis};
-use super::provenance::{owner_triple, provenance_code};
+use super::provenance::provenance_code;
 use super::row::{
     map_event_row, CanonicalEventRawExport, CanonicalEventRow, CompactEventPage, EventAppendResult,
-    EventPage, EventSearchHit, KernelEventInput,
+    EventPage, KernelEventInput,
 };
 use super::EventError;
 
@@ -36,12 +36,18 @@ const MAX_SEQUENCE_SQL: &str = "SELECT MAX(sequence) FROM canonical_events WHERE
 const LAST_TURN_BOUNDARY_SQL: &str = "SELECT COALESCE(MAX(sequence), 0) FROM canonical_events
      WHERE owner_key = ?1 AND event_type IN ('turn.completed', 'turn.failed', 'turn.unit') AND sequence < ?2";
 pub(super) const COMPACT_METADATA_SQL: &str =
-    "SELECT sequence, event_type = 'turn.unit' FROM canonical_events
-     WHERE owner_key = ?1 AND sequence > ?2 ORDER BY sequence";
+    "SELECT sequence, CASE WHEN event_type <> 'turn.unit' THEN 0
+        WHEN NOT EXISTS (SELECT 1 FROM rollup_migration_state s
+                         WHERE s.owner_key=e.owner_key AND s.unit_event_id=e.owner_key || '#' || e.sequence
+                           AND s.state='mismatch') THEN 1 END
+     FROM canonical_events e WHERE owner_key = ?1 AND sequence > ?2 ORDER BY sequence";
 pub(super) const COMPACT_SPANS_SQL: &str =
-    "SELECT rollup_seq_start, rollup_seq_end FROM canonical_events
+    "SELECT rollup_seq_start, rollup_seq_end FROM canonical_events e
      WHERE owner_key = ?1 AND event_type = 'turn.unit'
-       AND rollup_seq_end >= ?2 AND rollup_seq_start <= ?3";
+       AND rollup_seq_end >= ?2 AND rollup_seq_start <= ?3
+       AND NOT EXISTS (SELECT 1 FROM rollup_migration_state s
+                       WHERE s.owner_key=e.owner_key AND s.unit_event_id=e.owner_key || '#' || e.sequence
+                         AND s.state='mismatch')";
 /// v15 存储列序（list/compact/trim 三路共用；尾部 rollup 列为 turn.unit 专用）。
 const EVENT_COLUMNS: &str = "owner_key, remote_session_id, sequence, client_generation, occurred_at, received_at, event_type, payload_version, identity, typed_payload, raw_payload, created_at, provenance, rollup_seq_start, rollup_seq_end";
 
@@ -787,7 +793,7 @@ impl EventRepo {
     }
 
     /// #81 L2：compact 读——返回「单元 + 未覆盖行」（升序）。被 turn.unit 覆盖的
-    /// 行不再读取（L3 裁剪后这些行已删除），前端读/解析行数随单元粒度下降。
+    /// 行不再读取。已标记 mismatch 的单元不能覆盖来源行，其载荷也不再交付。
     ///
     /// #205：过滤**不**下推成按跨度内联的 SQL 谓词（跨度过千时表达式深度/参数个数越线），
     /// 而是先用一条只取 `sequence/event_type` 两列的元数据扫描判定「这一行要不要」，再按
@@ -846,9 +852,12 @@ impl EventRepo {
                         break;
                     };
                     let sequence: i64 = row.get(0)?;
-                    let unit: bool = row.get(1)?;
                     *cursor = Some(sequence);
                     *budget = budget.saturating_sub(1);
+                    // 已标记 mismatch 的单元仍计入扫描预算，跳过其载荷。
+                    let Some(unit) = row.get::<_, Option<bool>>(1)? else {
+                        continue;
+                    };
                     // 预算按物理行扣除。已知覆盖的普通行无需再进入分配与跨度筛选。
                     if unit || covered_through.is_none_or(|end| sequence > end) {
                         batch.push((sequence, unit));
@@ -986,63 +995,38 @@ impl EventRepo {
         let Some(stored) = stored else {
             return Ok(None);
         };
-        let unit = stored.decode()?;
-        let outcome = Self::trim_one_unit(&tx, &unit)?;
+        let (owner_key, event_id) = stored.trim_identity();
+        let outcome = match stored.decode() {
+            Ok(unit) => Self::trim_one_unit(&tx, unit)?,
+            Err(EventError::Corrupt(_)) => RollupUnitOutcome::ShaMismatch,
+            Err(error) => return Err(error),
+        };
+        let state = match outcome {
+            RollupUnitOutcome::ShaMismatch => "mismatch",
+            RollupUnitOutcome::Trimmed | RollupUnitOutcome::AlreadyGone => "trimmed",
+        };
+        Self::mark_rollup_state(&tx, &owner_key, &event_id, state)?;
         tx.commit()?;
         Ok(Some(outcome))
     }
 
     fn trim_one_unit(
         tx: &rusqlite::Transaction<'_>,
-        unit: &CanonicalEventRow,
+        unit: CanonicalEventRow,
     ) -> Result<RollupUnitOutcome, EventError> {
-        let owner_key = &unit.owner_key;
-        let span = unit.rollup_seq_start.zip(unit.rollup_seq_end).or_else(|| {
-            // 旧库未回填跨度列时使用单元内的元数据。
-            let typed = unit.typed_payload.as_ref()?;
-            Some((
-                typed.get("seqStart")?.as_i64()?,
-                typed.get("seqEnd")?.as_i64()?,
-            ))
-        });
-        let Some((start, end)) =
-            span.filter(|&(start, end)| start >= 1 && start <= end && end < unit.sequence)
-        else {
-            // #762：永久跳过必须落库，否则下一次 claim 仍会选中同一坏单元。
-            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "mismatch")?;
+        // 先校验落库 segments，只带摘要及信封字段去读取来源，避免两棵载荷树同时驻留。
+        let Some(proof) = crate::turn_rollup::TrimProof::from_unit(unit) else {
             return Ok(RollupUnitOutcome::ShaMismatch);
         };
-        let rows = query_event_rows(tx, owner_key, start, end)?;
+        let rows = query_event_rows(tx, &proof.owner_key, proof.start, proof.end)?;
         if rows.is_empty() {
-            // 续跑：行已删除（上次运行在标记前中断）→ 只补标记
-            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "trimmed")?;
             return Ok(RollupUnitOutcome::AlreadyGone);
         }
-        // #380-b：重折必须按**单元自己记录的方案**——方案一变，同一批行折出的 segments 就不同，
-        // 认错方案会让旧单元永远 ShaMismatch（保留行、永久跳过，等于迁移停摆）。
-        let scheme = unit
-            .typed_payload
-            .as_ref()
-            .and_then(|typed| typed.get("foldScheme"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let rebuilt = crate::turn_rollup::fold_turn_rows_with_scheme(&rows, scheme.as_deref());
-        let expected = unit
-            .typed_payload
-            .as_ref()
-            .and_then(|typed| typed.get("contentSha256"))
-            .and_then(serde_json::Value::as_str);
-        // 未知方案的空串表示无法重折。旧行里即使也存了空串，仍无可核验的摘要。
-        if rebuilt.content_sha256.is_empty() || expected != Some(rebuilt.content_sha256.as_str()) {
-            // 折叠前后文本等价校验失败：保留行（不丢弃），永久跳过并计入
-            Self::mark_rollup_state(tx, owner_key, &unit.event_id, "mismatch")?;
+        if !proof.matches_sources(&rows) {
             return Ok(RollupUnitOutcome::ShaMismatch);
         }
-        tx.prepare_cached("DELETE FROM canonical_events WHERE owner_key = ?1 AND sequence >= ?2 AND sequence <= ?3")
-            .map_err(EventError::from)?
-            .execute(params![owner_key, start, end])
-            .map_err(EventError::from)?;
-        Self::mark_rollup_state(tx, owner_key, &unit.event_id, "trimmed")?;
+        tx.prepare_cached("DELETE FROM canonical_events WHERE owner_key = ?1 AND sequence >= ?2 AND sequence <= ?3")?
+            .execute(params![proof.owner_key, proof.start, proof.end])?;
         Ok(RollupUnitOutcome::Trimmed)
     }
 
@@ -1110,100 +1094,5 @@ impl EventRepo {
             .optional()
             .map_err(EventError::from)?;
         Ok(export)
-    }
-
-    /// B6 / #445：跨 owner 内容搜索——在 raw_payload / typed_payload / event_type 上做
-    /// 大小写不敏感 LIKE，返回**命中行**定位（owner 三元组 + sequence/event_type/
-    /// occurred_at + instr 偏移）。WHERE 三列与 pattern 构造与候选 owner 版一字不改
-    /// （recall 不变）；`lower()` 是 ASCII 折叠，与 NOCASE 语义对齐。#488 批③：query
-    /// 中的 LIKE 通配符（`%`/`_`）与转义符 `\` 一律按**字面量**匹配（`ESCAPE '\'`），
-    /// 用户输入不再被解释成通配符；instr 定位仍用原 query，offset 语义不变。
-    /// 前端对命中行定向拉行后投影复核（匹配与命中同源）。limit 为命中行上限。
-    pub fn search_hits(&self, query: &str, limit: u32) -> Result<Vec<EventSearchHit>, EventError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| EventError::Unavailable("event repo lock poisoned".into()))?;
-        // #488 批③：先转义转义符本身，再转义 `%`/`_`——顺序不可换（否则转义引入的
-        // 反斜杠会被二次转义）。
-        let escaped = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
-        let mut stmt = conn
-            .prepare_cached(
-                // #668：只取轻量列 + 下推 LIMIT。排序表达式的结论与 Rust 侧
-                // `(profile, agent, local, sequence)` 元组序逐字节等价：owner_key 是
-                // JSON 数组，逐字段 `json_extract` 比较（BINARY 字节序 = Rust str Ord），
-                // `COALESCE(…, '')` 对齐 `owner_triple` 对畸形 owner 的空串回退。
-                // 旧写法无 LIMIT：整库命中时把两列 payload 与两次 instr 全部物化后
-                // 才截断（150k 命中 ≈ 1 s / 数百 MB）。
-                "SELECT owner_key, remote_session_id, sequence, event_type, occurred_at
-                 FROM canonical_events
-                 WHERE event_type LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                    OR raw_payload LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                    OR COALESCE(typed_payload, '') LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                 ORDER BY COALESCE(json_extract(owner_key, '$[0]'), ''),
-                          COALESCE(json_extract(owner_key, '$[1]'), ''),
-                          COALESCE(json_extract(owner_key, '$[2]'), ''),
-                          sequence
-                 LIMIT ?3",
-            )
-            .map_err(EventError::from)?;
-        let rows = stmt
-            .query_map(params![pattern, query, i64::from(limit)], |row| {
-                let owner_key: String = row.get(0)?;
-                let (profile_id, agent_id, local_session_id) = owner_triple(&owner_key);
-                Ok((
-                    owner_key,
-                    EventSearchHit {
-                        profile_id,
-                        agent_id,
-                        local_session_id,
-                        remote_session_id: row.get(1)?,
-                        sequence: row.get(2)?,
-                        event_type: row.get(3)?,
-                        occurred_at: row.get::<_, String>(4)?,
-                        match_offset: None,
-                    },
-                ))
-            })
-            .map_err(EventError::from)?;
-        let mut located = Vec::new();
-        for row in rows {
-            located.push(row.map_err(EventError::from)?);
-        }
-        // 与候选 owner 版（v15）一致的排序截断语义：按 (profile, agent, local) 排序
-        // 后截断；稳定排序保留 SQL 侧 owner 内 sequence 升序。SQL 已按同一序截断，
-        // 这里保留兜底（行数 ≤ limit）。
-        located.sort_by(|(_, a), (_, b)| {
-            (&a.profile_id, &a.agent_id, &a.local_session_id).cmp(&(
-                &b.profile_id,
-                &b.agent_id,
-                &b.local_session_id,
-            ))
-        });
-        located.truncate(limit as usize);
-        // matchOffset 只对返回行按主键补取（advisory 字段：与命中同源，用同一 query）。
-        let mut offset_stmt = conn
-            .prepare_cached(
-                "SELECT NULLIF(instr(lower(raw_payload), lower(?2)), 0),
-                        NULLIF(instr(lower(COALESCE(typed_payload, '')), lower(?2)), 0)
-                 FROM canonical_events WHERE owner_key = ?1 AND sequence = ?3",
-            )
-            .map_err(EventError::from)?;
-        let mut hits = Vec::with_capacity(located.len());
-        for (owner_key, mut hit) in located {
-            let offsets: Option<(Option<i64>, Option<i64>)> = offset_stmt
-                .query_row(params![owner_key, query, hit.sequence], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()
-                .map_err(EventError::from)?;
-            hit.match_offset = offsets.and_then(|(raw, typed)| raw.or(typed));
-            hits.push(hit);
-        }
-        Ok(hits)
     }
 }

@@ -24,7 +24,7 @@ export interface BrowserSheetEffectsDeps {
   syncBounds(): void
   recordCurrentPage(url: string | null | undefined, title?: string | null): void
   setAddress(url: string): void
-  setSnapshot: Setter<BrowserSnapshot>
+  updateSnapshot(next: BrowserSnapshot): void
   setPreviewRevision: Setter<number>
   navigateTo(rawUrl: string): Promise<void>
   tabCommand(command: 'new' | 'select' | 'close' | 'open', tabId?: number, url?: string): Promise<void>
@@ -97,18 +97,22 @@ export function wireBrowserSheetEffects(deps: BrowserSheetEffectsDeps): void {
     const status = browserEventFeed.subscribe<BrowserSnapshot>('pylon:browser-status', payload => {
       if (!disposed) deps.applySnapshot(payload)
     })
-    const page = browserEventFeed.subscribe<{ tabId: number; active: boolean; url?: string | null; title?: string | null }>('pylon:browser-page', payload => {
+    const page = browserEventFeed.subscribe<{ tabId: number; active: boolean; documentRevision?: number; url?: string | null; title?: string | null }>('pylon:browser-page', payload => {
       if (disposed) return
-      deps.setSnapshot(previous => ({
+      const previous = untrack(deps.snapshot)
+      const active = payload.tabId === previous.activeTabId
+      const tab = previous.tabs.find(tab => tab.id === payload.tabId)
+      if (!tab || (payload.documentRevision ?? 0) < (tab.documentRevision ?? 0)) return
+      deps.updateSnapshot({
         ...previous,
-        ...(payload.active ? { url: payload.url, title: payload.title } : {}),
-        tabs: previous.tabs.map(tab => tab.id === payload.tabId ? { ...tab, url: payload.url, title: payload.title } : tab),
-      }))
-      if (payload.active) {
+        ...(active ? { url: payload.url, title: payload.title } : {}),
+        tabs: previous.tabs.map(tab => tab.id === payload.tabId ? { ...tab, documentRevision: payload.documentRevision, url: payload.url, title: payload.title } : tab),
+      })
+      if (active) {
         deps.setAddress(payload.url && payload.url !== 'about:blank' ? payload.url : '')
         deps.recordCurrentPage(payload.url, payload.title)
+        deps.notifyPageChanged()
       }
-      deps.notifyPageChanged()
     })
     onCleanup(() => {
       disposed = true

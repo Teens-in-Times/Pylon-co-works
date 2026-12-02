@@ -2,7 +2,7 @@ import { createMemo } from 'solid-js'
 import { save } from '@tauri-apps/plugin-dialog'
 import { createZustandSignal } from '../../infrastructure/state/solidStoreBridge.ts'
 import { appClients } from '../../app/appClients.ts'
-import { refreshSessionsBackend, useIdentityStore } from '../../domains/identity/identityStore'
+import { useIdentityStore } from '../../domains/identity/identityStore'
 import { useRuntimeStore } from '../../domains/runtime/runtimeStore'
 import { useWorkspaceEntityStore } from '../../domains/workspace/workspaceEntityStore'
 import { reportRuntimeError } from '../../app/runtimeError'
@@ -68,14 +68,6 @@ export function createAgentSidebarSharedProps(ctx: SheetContext): () => AgentSid
     const result = await removeSessionTransaction(id, {
       findSession: sessionId => sessionsNow.find(s => s.id === sessionId),
       deleteSessionLocal: s => sessionClient.deleteUserSessionLocal({ sessionId: s.id, ownerKey: sessionDurableOwnerKey(s) }),
-      refreshSessionsBackend,
-      // tombstone 成功后立即封住在途 canonical 写；revision 刷新可能仍在等待。
-      markSessionDeleting: sessionId => {
-        const target = sessionsNow.find(session => session.id === sessionId)
-        if (target) {
-          getCanonicalEventFeed().discard(sessionDurableOwnerKey(target))
-        }
-      },
       markSessionDeleted: sessionId => {
         const target = sessionsNow.find(s => s.id === sessionId)
         if (target) {
@@ -88,7 +80,7 @@ export function createAgentSidebarSharedProps(ctx: SheetContext): () => AgentSid
         ? sessionClient.deleteSessionAgentSide({ agentId: s.agentId, source: s.source, periId: s.periId })
         : Promise.resolve(),
       finalizeSessionDelete: s => sessionClient.finalizeUserSessionDelete({ sessionId: s.id, ownerKey: sessionDurableOwnerKey(s) }),
-      removeSession: sessionId => useIdentityStore.getState().removeSession(sessionId),
+      removeSession: sessionId => useIdentityStore.getState().reconcileDeletedSession(sessionId),
       clearMessages: sessionId => clearMessageStorage(sessionId, localStorage),
       reportError: (action, error) => reportRuntimeError(action, error),
       // API 1.3 生命周期通知:closing→deleting→deleted→closed(观察语义)。

@@ -298,7 +298,10 @@ function mockBrowserPageSnapshot(): Record<string, unknown> {
   const tab = activeMockBrowserTab()
   const frameDocument = previewFrameDocument()
   if (frameDocument) {
-    const current = frameDocument.defaultView?.location.href || tab.url
+    const frameUrl = frameDocument.defaultView?.location
+    const current = frameUrl?.origin === window.location.origin && frameUrl.pathname === '/__pylon_browser_proxy'
+      ? new URLSearchParams(frameUrl.search).get('url') ?? tab.url
+      : frameUrl?.href ?? tab.url
     const links = Array.from(frameDocument.querySelectorAll<HTMLAnchorElement>('a[href]')).slice(0, 100).map((element, index) => ({
       index,
       text: previewElementLabel(element),

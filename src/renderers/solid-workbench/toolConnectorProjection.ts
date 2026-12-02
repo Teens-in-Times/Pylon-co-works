@@ -40,7 +40,7 @@ export function buildLegacyToolConnectorEdges(
 
 export function buildCanonicalToolConnectorEdges(
   placement: ActivityTimelinePlacement,
-  document: WorkbenchDocument | undefined,
+  document: Pick<WorkbenchDocument, 'activities'> | undefined,
   context: SolidWorkbenchContextValue,
 ): SolidToolConnectorEdge[] {
   if (!document) return []

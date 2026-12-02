@@ -483,25 +483,39 @@ impl AppState {
     /// 平台 ingest 目标 runtime 就绪检查（B10.3）：未连接时懒启动连接。
     /// announce=false——平台消息路由不切换/不广播 GUI active agent 状态。
     // agent_lifecycle 跨 await：双检查模式，拿锁后重查状态防并发连接
-    pub(crate) async fn ensure_runtime_ready(
+    pub(crate) async fn ensure_runtime_ready<R: tauri::Runtime>(
         &self,
         runtime: &Arc<AgentRuntime>,
         agent_id: &str,
-        window: &tauri::Window,
+        window: Option<&tauri::Window<R>>,
     ) -> Result<(), String> {
-        let status = runtime
-            .agent_runtime
-            .lock()
-            .map(|s| s.status)
-            .unwrap_or(AgentLifecycleStatus::Disconnected);
-        if matches!(
-            status,
-            AgentLifecycleStatus::Connected
-                | AgentLifecycleStatus::Connecting
-                | AgentLifecycleStatus::Reconnecting
-        ) {
+        let lifecycle_status = || {
+            runtime
+                .agent_runtime
+                .lock()
+                .map(|s| s.status)
+                .map_err(|error| error.to_string())
+        };
+        let initial = lifecycle_status()?;
+        if initial == AgentLifecycleStatus::Connected {
             return Ok(());
         }
+        let _lifecycle_guard = HeldAcrossAwait::new(runtime.agent_lifecycle.lock().await);
+        let status = lifecycle_status()?;
+        if status == AgentLifecycleStatus::Connected {
+            return Ok(());
+        }
+        if matches!(
+            initial,
+            AgentLifecycleStatus::Connecting | AgentLifecycleStatus::Reconnecting
+        ) {
+            return Err(format!(
+                "agent activation did not complete: {agent_id} ({status:?})"
+            ));
+        }
+        let window = window.ok_or_else(|| {
+            format!("gateway ingest cannot start {agent_id} without a host window")
+        })?;
         let agent = self
             .config
             .agents
@@ -510,26 +524,11 @@ impl AppState {
             .get(agent_id)
             .cloned()
             .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
-        let continuity = if matches!(status, AgentLifecycleStatus::Crashed) {
+        let continuity = if status == AgentLifecycleStatus::Crashed {
             crate::agent::runtime::SessionContinuity::Unknown
         } else {
             crate::agent::runtime::SessionContinuity::Invalidated
         };
-        let _lifecycle_guard = HeldAcrossAwait::new(runtime.agent_lifecycle.lock().await);
-        // 双检查：拿到生命周期锁后重查（防并发连接）
-        let status = runtime
-            .agent_runtime
-            .lock()
-            .map(|s| s.status)
-            .unwrap_or(AgentLifecycleStatus::Disconnected);
-        if matches!(
-            status,
-            AgentLifecycleStatus::Connected
-                | AgentLifecycleStatus::Connecting
-                | AgentLifecycleStatus::Reconnecting
-        ) {
-            return Ok(());
-        }
         let handles = AppStateHandles::from_state(self);
         crate::lifecycle::do_connect_and_replace(
             &handles,
@@ -1386,6 +1385,7 @@ gateway:
             mcp_servers: None,
             cwd: None,
             known_peri_id: None,
+            origin: PromptOrigin::Gui,
         };
         let result =
             send_prompt_core::<tauri::test::MockRuntime>(&state, &runtime, None, &gateway, &ctx)

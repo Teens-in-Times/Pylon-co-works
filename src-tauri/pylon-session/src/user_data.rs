@@ -506,6 +506,12 @@ impl UserDataStore {
         payload: serde_json::Value,
         expected_revision: Option<i64>,
     ) -> Result<i64, UserDataError> {
+        if key == UserDataKey::Sessions
+            && payload.get("replaceSession").is_some()
+            && payload.get("version").is_none()
+        {
+            return self.replace_session(&payload["replaceSession"], expected_revision);
+        }
         let version = match key {
             UserDataKey::Profiles => validate_profiles(&payload)?,
             UserDataKey::Sessions => validate_sessions(&payload)?,
@@ -562,6 +568,66 @@ impl UserDataStore {
         .map_err(UserDataError::from)?;
         tx.commit().map_err(UserDataError::from)?;
         Ok(new_revision)
+    }
+
+    /// Replace one existing row without moving sessions, materializing the journal in Rust,
+    /// or sending unaffected entries through the WebView. CAS and size validation share the transaction.
+    fn replace_session(
+        &self,
+        row: &serde_json::Value,
+        expected: Option<i64>,
+    ) -> Result<i64, UserDataError> {
+        let key = UserDataKey::Sessions;
+        let expected = expected.ok_or_else(|| as_corrupt(key, "行替换缺少 expectedRevision"))?;
+        let id = row
+            .get("id")
+            .and_then(text_of)
+            .ok_or_else(|| as_corrupt(key, "缺少会话 id"))?;
+        if row
+            .get("agentId")
+            .is_some_and(|value| text_of(value).is_none())
+        {
+            return Err(as_corrupt(key, "agentId 必须为非空字符串"));
+        }
+        let body = row.to_string();
+        if body.len() > MAX_USER_DATA_BYTES {
+            return Err(as_corrupt(key, "会话超过字节上限"));
+        }
+        let mut conn = self.conn.lock().map_err(lock_err)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let revision: i64 = tx
+            .query_row(
+                "SELECT revision FROM user_data WHERE key='sessions'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if expected != revision {
+            return Err(UserDataError::RevisionConflict {
+                expected,
+                actual: revision,
+            });
+        }
+        let index: i64 = tx
+            .query_row(
+                "SELECT j.key FROM user_data AS u, json_each(u.payload, '$.sessions') AS j
+             WHERE u.key='sessions' AND json_extract(j.value,'$.id')=?1 LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| UserDataError::NotFound("找不到待更新的会话".into()))?;
+        let bytes: i64 = tx.query_row(
+            "UPDATE user_data SET payload=json_set(payload, ?1, json(?2)), revision=revision+1, updated_at=?3
+             WHERE key='sessions' RETURNING length(CAST(payload AS BLOB))",
+            params![format!("$.sessions[{index}]"), body, now_millis()], |r| r.get(0),
+        )?;
+        if bytes > MAX_USER_DATA_BYTES as i64 {
+            return Err(as_corrupt(key, "sessions 超过字节上限"));
+        }
+        tx.commit()?;
+        Ok(revision + 1)
     }
 
     /// 读取 envelope 行的 helper（单事务内复用；key 恒为合法的两个常量之一）。
@@ -681,6 +747,10 @@ impl UserDataStore {
                         if session.get("profileId").and_then(serde_json::Value::as_str)
                             == Some(profile_id)
                         {
+                            if session["historyProfileId"].as_str().is_none() {
+                                session["historyProfileId"] =
+                                    serde_json::Value::String(profile_id.to_owned());
+                            }
                             session["profileId"] = serde_json::Value::String(fallback.clone());
                         }
                     }
@@ -733,10 +803,14 @@ impl UserDataStore {
             .and_then(|v| v.as_array_mut())
             .ok_or_else(|| as_corrupt(UserDataKey::Sessions, "缺少 sessions 数组"))?;
         let before = arr.len();
-        arr.retain(|session| {
-            session.get("id").and_then(serde_json::Value::as_str) != Some(session_id)
-        });
-        if arr.len() == before {
+        arr.retain(|session| session.get("id").and_then(text_of) != Some(session_id));
+        let mut removed = arr.len() != before;
+        if let Some(turns) = sessions.get_mut("turns").and_then(|v| v.as_array_mut()) {
+            let count = turns.len();
+            turns.retain(|turn| turn.get("sessionId").and_then(text_of) != Some(session_id));
+            removed |= turns.len() != count;
+        }
+        if !removed {
             return Err(UserDataError::NotFound(format!(
                 "session 不存在: {session_id}"
             )));
@@ -1254,6 +1328,10 @@ mod tests {
             .load(UserDataKey::Sessions)
             .expect("load")
             .expect("present");
+        assert_eq!(
+            sessions.payload["sessions"][0]["historyProfileId"],
+            "profile-a"
+        );
         let rebinds: Vec<&str> = sessions.payload["sessions"]
             .as_array()
             .unwrap()
@@ -1265,6 +1343,29 @@ mod tests {
             vec!["profile-b", "profile-b"],
             "引用会话已重绑定到 fallback"
         );
+    }
+
+    #[test]
+    fn replacing_a_row_preserves_order_turns_and_rejects_stale_or_oversize_changes() {
+        let store = UserDataStore::open_in_memory().unwrap();
+        let key = UserDataKey::Sessions;
+        let mut source = sessions_payload();
+        source["turns"] = serde_json::json!([{"id":"t1"}]);
+        store.save(key, source.clone(), None).unwrap();
+        let patch =
+            serde_json::json!({"replaceSession":{"id":"s2","agentId":"vega","pinned":true}});
+        assert_eq!(store.save(key, patch.clone(), Some(1)).unwrap(), 2);
+        assert_eq!(
+            store.save(key, patch.clone(), Some(1)).unwrap_err().code(),
+            "user_data_revision_conflict"
+        );
+        let large = serde_json::json!({"replaceSession":{"id":"s2","name":"x".repeat(MAX_USER_DATA_BYTES)}});
+        assert!(store.save(key, large, Some(2)).is_err());
+        let after = store.load(key).unwrap().unwrap();
+        assert_eq!(after.revision, 2);
+        assert_eq!(after.payload["sessions"][0], source["sessions"][0]);
+        assert_eq!(after.payload["sessions"][1], patch["replaceSession"]);
+        assert_eq!(after.payload["turns"], source["turns"]);
     }
 
     #[test]
@@ -1332,6 +1433,27 @@ mod tests {
             .filter_map(|s| s["id"].as_str())
             .collect();
         assert_eq!(ids, vec!["s2"], "s1 已从 envelope 移除");
+    }
+
+    #[test]
+    fn delete_session_keeps_other_writers_rows_and_removes_only_the_owned_turns() {
+        let store = UserDataStore::open_in_memory().unwrap();
+        let key = UserDataKey::Sessions;
+        let latest = serde_json::json!({
+            "version": 3, "sessions": [{"id":" s1 "},{"id":"s2","name":"other window"}],
+            "turns": [{"id":"t1","sessionId":" s1 "},{"id":"t2","sessionId":"s2"}]
+        });
+        store.save(key, latest.clone(), None).unwrap();
+        assert_eq!(store.delete_session("s1").unwrap(), 2);
+        let saved = store.load(key).unwrap().unwrap();
+        assert_eq!(
+            saved.payload["sessions"],
+            serde_json::json!([latest["sessions"][1]])
+        );
+        assert_eq!(
+            saved.payload["turns"],
+            serde_json::json!([latest["turns"][1]])
+        );
     }
 
     #[test]

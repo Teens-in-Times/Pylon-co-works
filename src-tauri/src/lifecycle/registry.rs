@@ -150,7 +150,7 @@ pub(crate) async fn acp_wire_trace_snapshot(
         return serde_json::to_value(trace.snapshot_jsonl(MAX_BYTES))
             .map_err(|error| PylonError::Acp(format!("wire JSONL export failed: {error}")));
     }
-    let records = trace.snapshot();
+    let records = trace.shared_snapshot();
     // #260-A2：单次持锁批量 correlate，替代逐条记录各取一次锁的旧路径；输出不变。
     let ordinals: Vec<u64> = records.iter().map(|record| record.monotonic_seq).collect();
     let correlations = trace.correlate_many(&ordinals);
@@ -168,7 +168,7 @@ pub(crate) async fn acp_wire_trace_snapshot(
         .collect();
     Ok(serde_json::json!({
         "traceId": trace.trace_id(),
-        "length": trace.len(),
+        "length": records.len(),
         "records": records,
         "canonicalCorrelations": canonical_correlations,
     }))

@@ -46,7 +46,8 @@ use crate::error::SessionError;
 /// v16：#155 T3 临时片段表；v15 升版只加表，既有 canonical 历史原样保留。
 /// v17：#664 compact 读的 rollup 跨度部分覆盖索引；v15/v16 原位加索引，行不动。
 /// v18：#763 为 L3 裁剪按全局序号建立待处理键，原位回填、保留历史。
-pub const SCHEMA_VERSION: i64 = 18;
+/// v19：#766 修复可唯一归属的旧本地会话历史引用，事件本身原样保留。
+pub const SCHEMA_VERSION: i64 = 19;
 
 /// Pylon 数据库头标识（PRAGMA application_id，'PYLN' 大端）。诊断用途：文件被误认成
 /// 其他应用数据时可据此识别。

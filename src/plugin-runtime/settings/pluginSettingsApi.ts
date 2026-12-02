@@ -43,9 +43,7 @@ export function createPluginSettingsApi(
     setValue: (key, value) => store.set(identity.pluginId, key, value),
     removeValue: key => store.remove(identity.pluginId, key),
     subscribe(listener) {
-      const unsubscribe = store.subscribe(identity.pluginId, listener)
-      try { scope.add(unsubscribe) } catch (error) { unsubscribe(); throw error }
-      return unsubscribe
+      return scope.trackUnsubscribe(store.subscribe(identity.pluginId, listener), { label: 'settings:subscribe' })
     },
   }
 }

@@ -33,6 +33,7 @@
  *   replay       = arrivalSeq（canonicalNormalizer 的 sequence = index+1）
  */
 
+import { readSessionSnapshot } from '../identity/sessionPersistence.ts'
 import { messageStorageKey, parseMessageSnapshot } from '../chat/messagePersistence.ts'
 import type { Message } from '../chat/messageTypes.ts'
 import { readChatReplayTrace } from '../chat/chatReplayTrace.ts'
@@ -143,6 +144,7 @@ export interface SessionIdentityExport {
   name?: string
   agentId?: string
   profileId?: string
+  historyProfileId?: string
   source?: string
   periId?: string | null
   workdir?: string
@@ -470,7 +472,7 @@ export async function collectReplaySection(
 export function resolveSessionIdentity(sessionId: string, storage: StorageLike): SessionIdentityExport | null {
   let raw: string | null
   try {
-    raw = storage.getItem('pylon-sessions')
+    raw = readSessionSnapshot(storage)
   } catch {
     return null
   }
@@ -498,6 +500,7 @@ export function resolveSessionIdentity(sessionId: string, storage: StorageLike):
     name: text(match.name),
     agentId: text(match.agentId),
     profileId: text(match.profileId),
+    ...(text(match.historyProfileId) ? { historyProfileId: text(match.historyProfileId) } : {}),
     source: text(match.source, `local:${sessionId}`),
     periId: text(match.periId) ?? null,
     workdir: text(match.workdir),
@@ -594,7 +597,7 @@ export async function exportThreeSourcesForSession(input: {
   const sqliteSectionPromise = (() => {
     if (identity?.profileId && identity?.agentId && identity?.source) {
       const ownerKey = toCanonicalOwnerKey({
-        profileId: identity.profileId,
+        profileId: identity.historyProfileId ?? identity.profileId,
         agentId: identity.agentId,
         localSessionId: identity.source,
       })
@@ -620,7 +623,7 @@ export async function exportThreeSourcesForSession(input: {
         periId: identity?.periId ?? null,
         cwd: input.cwd ?? identity?.workdir ?? null,
         agentId: input.agentId ?? identity?.agentId ?? null,
-        profileId: identity?.profileId ?? null,
+        profileId: identity?.historyProfileId ?? identity?.profileId ?? null,
       },
       transport: input.transport,
     }),

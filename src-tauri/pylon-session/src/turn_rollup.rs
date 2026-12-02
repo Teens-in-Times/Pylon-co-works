@@ -8,7 +8,7 @@
 //! 嵌入形状是 **EVT-01 canonical 事件**（嵌套 owner/provenance，由
 //! `canonical_event_wire` 产出），与前端 `CanonicalConversationEvent` 契约同构。
 //! `contentSha256` 覆盖 segments 的规范化序列化字节，L3 裁剪迁移按
-//! 「重折叠 sha256 == 单元 sha256」校验通过后才删行（裁决 1：允许彻底丢弃）。
+//! 校验落库 segments 和来源行重折的摘要及信封字段后才删原行。
 //!
 //! 未终结 turn 不折叠（只在终态事件写入时触发）。
 
@@ -95,6 +95,14 @@ fn delta_sequence_span(row: &CanonicalEventRow) -> Option<(i64, i64)> {
         return None;
     }
     Some((start, end))
+}
+
+/// L1 批次行落在跨度末位，单元与其首段均从该批次的逻辑起点开始。
+fn turn_start(row: &CanonicalEventRow) -> i64 {
+    match static_delta_type(&row.event_type) {
+        Some(_) => delta_sequence_span(row).map_or(row.sequence, |span| span.0),
+        None => row.sequence,
+    }
 }
 
 /// 折叠 turn 范围行（升序、含 terminal 行）为保序 segments。
@@ -368,6 +376,77 @@ pub fn fold_turn_rows_with_scheme(rows: &[CanonicalEventRow], scheme: Option<&st
     }
 }
 
+/// 删行前需与来源重折对照的单元字段。正文校验完即释放。
+pub(crate) struct TrimProof {
+    pub(crate) owner_key: String,
+    pub(crate) start: i64,
+    pub(crate) end: i64,
+    count: u64,
+    scheme: String,
+    sha256: String,
+    terminal_type: String,
+    terminal_time: String,
+    generation: i64,
+    remote_session_id: Option<String>,
+}
+
+impl TrimProof {
+    pub(crate) fn from_unit(unit: CanonicalEventRow) -> Option<Self> {
+        let payload = unit.typed_payload?;
+        let start = payload.get("seqStart")?.as_i64()?;
+        let end = payload.get("seqEnd")?.as_i64()?;
+        let count = payload.get("foldedCount")?.as_u64()?;
+        let scheme = payload.get("foldScheme")?.as_str()?;
+        let terminal = payload.get("terminal")?;
+        let terminal_type = terminal.get("eventType")?.as_str()?;
+        let terminal_time = terminal.get("occurredAt")?.as_str()?;
+        let segments = payload.get("segments")?;
+        let sha256 = payload.get("contentSha256")?.as_str()?;
+        if unit.event_type != TURN_UNIT_EVENT_TYPE
+            || unit.payload_version != 1
+            || payload.get("aggregateKind")?.as_str()? != TURN_UNIT_AGGREGATE_KIND
+            || start < 1
+            || end < start
+            || end >= unit.sequence
+            || count == 0
+            || unit.rollup_seq_start.is_some_and(|column| column != start)
+            || unit.rollup_seq_end.is_some_and(|column| column != end)
+            || !matches!(scheme, TURN_UNIT_FOLD_SCHEME | TURN_UNIT_FOLD_SCHEME_V1)
+            || !is_turn_terminal(terminal_type)
+            || segments.as_array()?.is_empty()
+            || segments_sha256(segments) != sha256
+        {
+            return None;
+        }
+        Some(Self {
+            owner_key: unit.owner_key,
+            start,
+            end,
+            count,
+            scheme: scheme.to_owned(),
+            sha256: sha256.to_owned(),
+            terminal_type: terminal_type.to_owned(),
+            terminal_time: terminal_time.to_owned(),
+            generation: unit.client_generation,
+            remote_session_id: unit.remote_session_id,
+        })
+    }
+
+    pub(crate) fn matches_sources(&self, rows: &[CanonicalEventRow]) -> bool {
+        let Some(terminal) = rows.last() else {
+            return false;
+        };
+        rows.len() as u64 == self.count
+            && turn_start(&rows[0]) == self.start
+            && terminal.sequence == self.end
+            && terminal.event_type == self.terminal_type
+            && terminal.occurred_at == self.terminal_time
+            && terminal.client_generation == self.generation
+            && terminal.remote_session_id == self.remote_session_id
+            && fold_turn_rows_with_scheme(rows, Some(&self.scheme)).content_sha256 == self.sha256
+    }
+}
+
 /// 构建单元行（terminal 已写入、`unit_sequence = terminal.sequence + 1`，
 /// 同事务内无并发插行）。rollup 列直接填充。
 pub fn build_turn_unit_row(
@@ -376,10 +455,7 @@ pub fn build_turn_unit_row(
     unit_sequence: i64,
 ) -> Result<CanonicalEventRow, EventError> {
     let fold = fold_turn_rows(rows);
-    let seq_start = rows
-        .first()
-        .map(|row| row.sequence)
-        .unwrap_or(terminal.sequence);
+    let seq_start = rows.first().map(turn_start).unwrap_or(terminal.sequence);
     let mut typed_payload = json!({
         "aggregateKind": TURN_UNIT_AGGREGATE_KIND,
         "seqStart": seq_start,

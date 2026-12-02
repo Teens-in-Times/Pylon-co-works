@@ -330,7 +330,7 @@ export async function buildDeleteForensicsArtifact(input: {
   try { identity = resolveSessionIdentity(sessionId, storage) } catch { /* 保持 null */ }
   if (identity?.profileId && identity?.agentId && identity?.source) {
     const ownerKey = toCanonicalOwnerKey({
-      profileId: identity.profileId,
+      profileId: identity.historyProfileId ?? identity.profileId,
       agentId: identity.agentId,
       localSessionId: identity.source,
     })

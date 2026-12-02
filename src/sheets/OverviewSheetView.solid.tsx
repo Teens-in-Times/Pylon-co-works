@@ -152,6 +152,7 @@ export default function OverviewSheetView(props: OverviewSheetViewProps) {
       },
     )
     if (!result.ok) {
+      if (result.kind === 'superseded') return
       setError(result.message)
       // Transport failures are already represented by the central ErrorCenter
       // (the standard owner-switch transaction reports there). Keep only

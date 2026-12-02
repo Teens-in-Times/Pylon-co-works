@@ -6,4 +6,4 @@
  */
 export type TransactionResult<T> =
   | { ok: true; value: T }
-  | { ok: false; kind: 'blocked' | 'validation' | 'transport' | 'conflict' | 'mismatch'; message: string; cause?: unknown }
+  | { ok: false; kind: 'blocked' | 'validation' | 'transport' | 'conflict' | 'mismatch' | 'superseded'; message: string; cause?: unknown }

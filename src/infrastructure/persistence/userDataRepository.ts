@@ -11,10 +11,9 @@
  * - revision baseline：首次保存前先读后端当前 revision 作为 expected 基准；每次成功
  *   保存以返回 revision 推进 baseline；expected 不匹配（跨写者）→ 后端返回
  *   user_data_revision_conflict，旧写被拒不覆盖新写，错误可见上报。
- * - 失败可见：envelope 为全量状态快照，写失败由下一次 mutation 的全量重发自动修复；
- *   错误经调用方可见上报（reportRuntimeError），不静默吞。
+ * - 同一 key 的 load 是写合并边界。不可用可有界重试，冲突需先显式重读。
  *
- * browser 模式不经过本模块（identityStore 直接同步读写 localStorage，读路径不变）。
+ * browser 模式由 identityStore 同步持久化到 localStorage。
  */
 import { IS_TAURI } from '../tauri/env'
 import { wireErrorParts } from '../tauri/errorPayload'
@@ -90,153 +89,141 @@ export interface ProfileDeleteResult {
 /** 用户数据持久化 client（load/save/deleteProfile）。 */
 export interface UserDataRepository {
   /** 读取 key 对应 envelope；无数据返回 null（顺带推进 revision baseline）。 */
-  load(key: UserDataKey): Promise<UserDataEnvelope | null>
+  load(key: UserDataKey, accept?: (envelope: UserDataEnvelope | null) => void): Promise<UserDataEnvelope | null>
   /** 保存 envelope（自描述含 version）；返回最新 revision。 */
-  save(key: UserDataKey, envelope: Record<string, unknown>): Promise<number>
+  save(key: UserDataKey, envelope: Record<string, unknown>, changedSession?: { id: string }): Promise<number>
   /** I14-W7：后端原子删除 Profile（fallback/重绑定/activeProfileId 单事务）。 */
   deleteProfile(profileId: string): Promise<ProfileDeleteResult>
   /** 等待全部 per-key 串行链落定（关闭前 flush / 测试收敛）。 */
   flush(): Promise<void>
 }
 
-interface KeyQueue {
-  /** 最近成功写后的 revision（expected 基准；null = 尚未初始化）。 */
-  baseline: number | null
-  /** 待写 envelope（尾部合并：在飞/排队期间的最新批次）。 */
-  pending: Record<string, unknown> | null
-  /** 串行链：同 key 至多一个在飞写，后写等待先写完成。 */
-  chain: Promise<void>
-  /** 最近一次尚未被成功持久化恢复的写失败；关闭 drain 必须传播。 */
-  lastError: unknown | null
+interface Write {
+  envelope: Record<string, unknown>
+  changedSession?: { id: string }
 }
 
-/** tauri adapter：typed invoke → 后端 SQLite UserDataStore。 */
+interface KeyQueue {
+  baseline: number | null
+  tail: { write: Write; result: Promise<number> } | null
+  retry: Write | null
+  chain: Promise<void>
+  lastError: unknown
+}
+
+function keyQueue(): KeyQueue {
+  return { baseline: null, tail: null, retry: null, chain: Promise.resolve(), lastError: null }
+}
+
 export function tauriUserDataRepository(): UserDataRepository {
-  const queues: Record<UserDataKey, KeyQueue> = {
-    profiles: { baseline: null, pending: null, chain: Promise.resolve(), lastError: null },
-    sessions: { baseline: null, pending: null, chain: Promise.resolve(), lastError: null },
-  }
+  const queues = { profiles: keyQueue(), sessions: keyQueue() }
 
   const loadImpl = async (key: UserDataKey): Promise<UserDataEnvelope | null> => {
     const { invoke } = await loadInvoke()
     return invoke<UserDataEnvelope | null>('user_data_load', { key }).catch(rejectUserDataError)
   }
 
-  const scheduleSave = (key: UserDataKey, envelope?: Record<string, unknown>): Promise<number> => {
-    const queue = queues[key]
-    let attemptedPersistence = false
-    if (envelope !== undefined) queue.pending = envelope
-    const run = queue.chain.then(async (): Promise<number> => {
-      const payload = queue.pending
-      queue.pending = null
-      if (payload === null) return queue.baseline ?? 0
-      attemptedPersistence = true
+  async function persist(key: UserDataKey, queue: KeyQueue, write: Write): Promise<number> {
+    const { invoke } = await loadInvoke()
+    for (let attempt = 1; ; attempt++) {
       try {
-        const { invoke } = await loadInvoke()
-        // 有界重试：user_data_unavailable（service 启动慢/瞬时不可用）→ 退避重试直到
-        // 成功。其他错误保持结构化失败，payload 留在 pending 供下一次 flush/mutation
-        // 重试，不能依赖“未来也许还会有一次 mutation”。
-        let result: UserDataSaveResult | null = null
-        let lastError: unknown = null
-        for (let attempt = 0; attempt < MAX_SAVE_RETRY; attempt++) {
-          if (queue.baseline === null) {
-            try {
-              const current = await loadImpl(key)
-              queue.baseline = current?.revision ?? 0
-            } catch (error) {
-              if (!isUnavailable(error)) throw error
-              lastError = error
-              await sleepFor(RETRY_DELAY_MS)
-              continue
-            }
-          }
+        if (queue.baseline === null) queue.baseline = (await loadImpl(key))?.revision ?? 0
+        const save = (payload: Record<string, unknown>) => invoke<UserDataSaveResult>('user_data_save', {
+          key, payload, expectedRevision: queue.baseline,
+        }).catch(rejectUserDataError)
+        let result: UserDataSaveResult
+        if (write.changedSession && queue.baseline > 0) {
           try {
-            result = await invoke<UserDataSaveResult>('user_data_save', {
-              key,
-              payload,
-              expectedRevision: queue.baseline,
-            }).catch(rejectUserDataError)
-            break
+            result = await save({ replaceSession: write.changedSession })
           } catch (error) {
-            if (asUserDataRepositoryError(error).code === 'user_data_revision_conflict') {
-              try {
-                const current = await loadImpl(key)
-                queue.baseline = current?.revision ?? 0
-              } catch { /* 刷新失败：保留旧 baseline 与 pending，由 flush 再试 */ }
-              throw error
-            }
-            if (isUnavailable(error)) {
-              lastError = error
-              await sleepFor(RETRY_DELAY_MS)
-              continue
-            }
-            throw error
+            // Older rows can have ids that normalize during hydration. Keep the same CAS fence.
+            if (asUserDataRepositoryError(error).code !== 'user_data_not_found') throw error
+            result = await save(write.envelope)
           }
-        }
-        if (result === null) {
-          throw lastError ?? new UserDataRepositoryError('user_data_unavailable', '写穿后端失败：重试次数耗尽')
+        } else {
+          result = await save(write.envelope)
         }
         queue.baseline = result.revision
         return result.revision
       } catch (error) {
-        // latest wins：期间若已有更新快照，不得用失败的旧 payload 覆盖；否则恢复本批。
-        if (queue.pending === null) queue.pending = payload
+        if (!isUnavailable(error) || attempt >= MAX_SAVE_RETRY) throw error
+        await sleepFor(RETRY_DELAY_MS)
+      }
+    }
+  }
+
+  function scheduleSave(key: UserDataKey, write: Write): Promise<number> {
+    const queue = queues[key]
+    if (queue.tail) {
+      // Different rows (or a whole-envelope operation) need the latest complete snapshot.
+      if (write.changedSession?.id !== queue.tail.write.changedSession?.id) write.changedSession = undefined
+      queue.tail.write = write
+      return queue.tail.result
+    }
+    const batch = { write, result: Promise.resolve(0) }
+    batch.result = queue.chain.then(async () => {
+      if (queue.tail === batch) queue.tail = null
+      if (queue.lastError && !isUnavailable(queue.lastError)) throw queue.lastError
+      try {
+        // A failed earlier row must be included when a newer write supersedes it.
+        if (queue.retry) batch.write.changedSession = undefined
+        const revision = await persist(key, queue, batch.write)
+        queue.retry = null
+        queue.lastError = null
+        return revision
+      } catch (error) {
+        queue.retry = isUnavailable(error) ? batch.write : null
+        queue.lastError = error
         throw error
       }
     })
-    // 链本身保持可续，但记录尚未恢复的最后写失败，供关闭 drain 判断 durability。
-    queue.chain = run.then(
-      () => {
-        if (attemptedPersistence) queue.lastError = null
-      },
-      (error) => {
-        queue.lastError = error
-      },
-    )
-    return run
+    queue.tail = batch
+    queue.chain = batch.result.then(() => {}, () => {})
+    return batch.result
   }
 
   return {
-    async load(key) {
-      // I14-W6（CR-002）：load 纳入 per-key 串行链——与在飞 save 串行化，杜绝
-      // "load 读到 save 前旧 revision 覆写 baseline"的自致冲突；读回也以链上最新
-      // 落库状态为基线。
+    load(key, accept) {
       const queue = queues[key]
+      queue.tail = null
       const run = queue.chain.then(async () => {
-        // 权威重读是 recovery boundary：此前失败后保留的全量 pending 可能建立在陈旧
-        // localStorage/cache 上，必须先丢弃，否则之后 flush 会把它反向覆盖到 SQLite。
-        queue.pending = null
-        queue.lastError = null
         const envelope = await loadImpl(key)
+        // A reconciler applies the snapshot before releasing queued writes to its new
+        // revision. If the view changed during the read it can reject the stale result.
+        accept?.(envelope)
         queue.baseline = envelope?.revision ?? 0
+        queue.retry = null
+        queue.lastError = null
         return envelope
       })
-      queue.chain = run.then(() => undefined, () => {})
+      queue.chain = run.then(() => {}, () => {})
       return run
     },
-    async save(key, envelope) {
-      return scheduleSave(key, envelope)
+    save(key, envelope, changedSession) {
+      return scheduleSave(key, { envelope, changedSession })
     },
-    async deleteProfile(profileId) {
-      // I14-W7：后端原子删除；返回 fallback + 新 revision（调用方据此重读权威状态）
-      const { invoke } = await loadInvoke()
-      return invoke<ProfileDeleteResult>('user_profile_delete', { profileId }).catch(rejectUserDataError)
+    deleteProfile(profileId) {
+      const partitions = Object.values(queues)
+      for (const queue of partitions) queue.tail = null
+      const run = Promise.all(partitions.map(queue => queue.chain)).then(async () => {
+        for (const queue of partitions) if (queue.lastError) throw queue.lastError
+        const { invoke } = await loadInvoke()
+        // Keep previous baselines until the caller reloads. Stale saves queued during deletion must fail CAS.
+        return invoke<ProfileDeleteResult>('user_profile_delete', { profileId }).catch(rejectUserDataError)
+      })
+      for (const queue of partitions) queue.chain = run.then(() => {}, () => {})
+      return run
     },
     async flush() {
-      // 先等待既有链，再对失败后保留的最新 pending 各重试一次；仍失败才阻止关闭。
-      await Promise.all([queues.profiles.chain, queues.sessions.chain])
-      const retries = (Object.keys(queues) as UserDataKey[])
-        .filter(key => queues[key].pending !== null)
-        .map(key => scheduleSave(key))
-      if (retries.length > 0) await Promise.allSettled(retries)
-      await Promise.all([queues.profiles.chain, queues.sessions.chain])
-      const failures = Object.values(queues)
-        .map(queue => queue.lastError)
-        .filter((error): error is NonNullable<typeof error> => error !== null)
-      if (failures.length === 1) throw failures[0]
-      if (failures.length > 1) {
-        throw new AggregateError(failures, '多个用户数据分区写穿失败')
+      await Promise.all(Object.values(queues).map(queue => queue.chain))
+      for (const key of ['profiles', 'sessions'] as const) {
+        const queue = queues[key]
+        if (queue.retry && !queue.tail) void scheduleSave(key, queue.retry).catch(() => {})
       }
+      await Promise.all(Object.values(queues).map(queue => queue.chain))
+      const failures = Object.values(queues).map(queue => queue.lastError).filter(Boolean)
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, '多个用户数据分区写穿失败')
     },
   }
 }

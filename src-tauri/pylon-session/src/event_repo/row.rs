@@ -57,6 +57,10 @@ pub(super) struct StoredCanonicalEventRow {
 }
 
 impl StoredCanonicalEventRow {
+    pub(super) fn trim_identity(&self) -> (String, String) {
+        (self.event.owner_key.clone(), self.event.event_id.clone())
+    }
+
     pub(super) fn decode(mut self) -> Result<CanonicalEventRow, EventError> {
         let event_id = self.event.event_id.clone();
         self.event.identity = self

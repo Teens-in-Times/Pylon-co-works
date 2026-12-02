@@ -56,12 +56,24 @@ describe('importConfigurationTransaction', () => {
     expect(storage.getItem(PROFILES_KEY)).toContain('"old"')
   })
 
+  it('异步刷新失败必须反馈导入未完成', async () => {
+    const { deps } = createDeps()
+    const error = new Error('SQLite revision conflict')
+    const result = await importConfigurationTransaction(validPayload(), {
+      ...deps, rehydrate: async keys => {
+        expect(keys).toContain(PROFILES_KEY)
+        throw error
+      },
+    })
+    expect(result).toMatchObject({ ok: false, kind: 'mismatch', cause: error })
+  })
+
   it('超大配置拒绝（报告 8.10 大小限制）', async () => {
     const { deps, calls } = createDeps()
-    const huge = '{"app":"pylon","version":1,"data":{"pylon-theme":"' + 'x'.repeat(600 * 1024) + '"}}'
+    const huge = '{"app":"pylon","version":1,"data":{"pylon-theme":"' + 'x'.repeat(16 * 1024 * 1024 + 1) + '"}}'
     const result = await importConfigurationTransaction(huge, deps)
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.message).toContain('过大')
+    if (!result.ok) expect(result.message).toContain('16 MiB')
     expect(calls).toEqual([])
   })
 

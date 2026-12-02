@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { buildExportPayload, buildExportPayloadAsync, preflightImportPayload } from '../configExportImport'
-import { PROFILE_STORAGE_KEY } from '../../domains/identity/profilePersistence'
+import { parseProfileEnvelope, PROFILE_STORAGE_KEY } from '../../domains/identity/profilePersistence'
 import { SESSION_STORAGE_KEY } from '../../domains/identity/sessionPersistence'
 
 interface StorageLike {
@@ -88,4 +88,21 @@ describe('I14-W8 preflight envelope 值校验', () => {
     }))
     expect(result.ok).toBe(true)
   })
+})
+
+it('#766 round trips a large multibyte backup and decodes archived array profiles', () => {
+  const rows = Array.from({ length: 2500 }, (_, i) => ({ id: String(i), name: '中文'.repeat(64) }))
+  const json = buildExportPayload(memoryStorage({
+    [SESSION_STORAGE_KEY]: JSON.stringify({ version: 3, sessions: rows }),
+    [PROFILE_STORAGE_KEY]: '[{"id":"archived"}]',
+  }))
+  expect(new Blob([json]).size).toBeGreaterThan(512 * 1024)
+  const checked = preflightImportPayload(json)
+  expect(checked.ok).toBe(true)
+  if (checked.ok) expect(parseProfileEnvelope(checked.data[PROFILE_STORAGE_KEY], []).activeProfileId).toBe('archived')
+})
+
+it('does not issue empty or unsupported backups that import would reject', () => {
+  expect(() => buildExportPayload(memoryStorage())).toThrow('没有可导入的配置项')
+  expect(() => buildExportPayload(memoryStorage({ [SESSION_STORAGE_KEY]: '{"version":99,"sessions":[]}' }))).toThrow('Session')
 })

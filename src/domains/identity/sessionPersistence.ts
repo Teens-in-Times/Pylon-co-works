@@ -20,6 +20,9 @@ export interface LegacySession {
   name: string
   source: string
   profileId: string
+  /** Original canonical journal owner after a profile rebind. */
+  historyProfileId?: string
+  pinned?: boolean
   createdAt: number
   lastActiveAt: number
   lastReplyAt?: number
@@ -90,6 +93,7 @@ function normalizeLegacySession(value: unknown, profiles: PersistedProfile[]): L
   const periId = text(raw.periId) || undefined
   const workspaceId = text(raw.workspaceId) || undefined
   const creationSnapshot = normalizeSessionCreationSnapshot(raw.creationSnapshot)
+  const historyProfileId = text(raw.historyProfileId) || (validProfileId !== profileId ? validProfileId : '')
 
   return {
     id,
@@ -97,6 +101,8 @@ function normalizeLegacySession(value: unknown, profiles: PersistedProfile[]): L
     name,
     source: text(raw.source).trim() || `local:${id}`,
     profileId,
+    ...(historyProfileId ? { historyProfileId } : {}),
+    ...(raw.pinned === true ? { pinned: true } : {}),
     createdAt,
     lastActiveAt: timestamp(raw.lastActiveAt, createdAt),
     ...(typeof raw.lastReplyAt === 'number' && Number.isFinite(raw.lastReplyAt) ? { lastReplyAt: raw.lastReplyAt } : {}),
@@ -236,15 +242,134 @@ export function parseSessions(raw: string | null, profiles: PersistedProfile[], 
   return parseStoredSessions(raw, profiles, hints ?? { activeSessionByAgent: {} }) ?? { kind: 'ready', sessions: [] }
 }
 
-export function persistSessions(storage: StorageLike, sessions: PersistedSession[], turns: Turn[] = []): boolean {
+// The snapshot is the atomic generation pointer. Keeping its discriminator first lets
+// a row write read the current generation without parsing or serializing the base.
+const snapshotPrefix = '{"snapshotId":"'
+const rowPrefix = 'pylon-session-row:v1:'
+const journalThreshold = 128
+const localGeneration = new WeakMap<StorageLike, { generation: string; rowIds?: Set<string> }>()
+
+type SnapshotStorage = Pick<StorageLike, 'getItem'> & Partial<Pick<Storage, 'key' | 'length'>>
+type RowEdits = Array<[string, unknown?]>
+
+function generationOf(raw: string | null): string | null {
+  if (!raw?.startsWith(snapshotPrefix)) return null
+  const end = snapshotPrefix.length + 36 // crypto.randomUUID()
+  return raw[end] === '"' ? raw.slice(snapshotPrefix.length, end) : null
+}
+
+function rowKey(generation: string, id: string): string {
+  return rowPrefix + generation + ':' + id
+}
+
+function storedKeys(storage: SnapshotStorage): string[] | undefined {
+  if (!storage.key || typeof storage.length !== 'number') return undefined
+  const keys: string[] = []
+  for (let i = 0, n = storage.length; i < n; i++) {
+    const key = storage.key(i)
+    if (key?.startsWith(rowPrefix)) keys.push(key)
+  }
+  return keys
+}
+
+function parseEdits(raw: string): RowEdits {
+  const edits: unknown = JSON.parse(raw)
+  if (!Array.isArray(edits) || !edits.every(pair => Array.isArray(pair) && (pair.length === 1 || pair.length === 2) && typeof pair[0] === 'string')) {
+    throw new Error('会话行缓存损坏')
+  }
+  return edits as RowEdits
+}
+
+export function readSessionSnapshot(storage: SnapshotStorage): string | null {
+  const raw = storage.getItem(SESSION_STORAGE_KEY)
+  if (!raw) return raw
+  const generation = generationOf(raw)
+  if (!generation) return raw
+  const prefix = rowPrefix + generation + ':'
+  const keys = storedKeys(storage)?.filter(key => key.startsWith(prefix))
+  if (keys?.length === 0) return raw
+  const envelope = JSON.parse(raw)
+  if (!envelope?.snapshotId || !Array.isArray(envelope.sessions)) return raw
+
+  const changes = new Map<string, Record<string, unknown>>()
+  for (const key of keys ?? envelope.sessions.map((row: Session) => rowKey(generation, row.id))) {
+    const edits = storage.getItem(key)
+    if (edits !== null) changes.set(key.slice(prefix.length), Object.fromEntries(parseEdits(edits)))
+  }
+  if (!changes.size) return raw
+  return JSON.stringify({ ...envelope, sessions: envelope.sessions.map((row: Session) => {
+    const edits = changes.get(row.id)
+    return edits ? { ...row, ...edits } : row
+  }) })
+}
+
+function persistSnapshot(storage: StorageLike, sessions: Array<PersistedSession | LegacySession>, turns: Turn[]): boolean {
   try {
-    storage.setItem(SESSION_STORAGE_KEY, serializeSessions(sessions, turns))
+    // Collect garbage before publishing a new generation. Never remove a key from a
+    // generation created concurrently after publication.
+    const oldKeys = storedKeys(storage)
+    const previous = oldKeys ? null : storage.getItem(SESSION_STORAGE_KEY)
+    const previousId = generationOf(previous)
+    const obsolete = oldKeys ?? (previousId
+      ? JSON.parse(previous!).sessions.map((row: Session) => rowKey(previousId, row.id)) as string[] : [])
+    const snapshotId = sessions.length >= journalThreshold ? globalThis.crypto?.randomUUID?.() : undefined
+    storage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+      ...(snapshotId ? { snapshotId } : {}), version: SESSION_SCHEMA_VERSION, sessions, ...(turns.length ? { turns } : {}),
+    }))
+    if (snapshotId) localGeneration.set(storage, { generation: snapshotId })
+    else localGeneration.delete(storage)
+    for (const key of obsolete) storage.removeItem(key)
     return true
   } catch {
-    // 存储不可用/写满：写盘失败不应让 identityStore action 抛异常；
-    // 返回 false 供调用方把"未保存"提升为可见状态（报告 1C L1）
     return false
   }
+}
+
+// Only the caller's changed fields cross a window boundary. A missing base can be
+// initialized from memory; a missing row in an existing base must never be resurrected.
+export function persistChangedSession(storage: StorageLike, id: string, patch: Partial<Session>, initialize: () => boolean): boolean {
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const raw = storage.getItem(SESSION_STORAGE_KEY)
+      if (raw === null) return initialize()
+      const generation = generationOf(raw)
+      if (generation) {
+        let known = localGeneration.get(storage)
+        if (known?.generation !== generation) {
+          const rows: Session[] = JSON.parse(raw).sessions
+          known = { generation, rowIds: new Set(rows.map(row => row.id)) }
+          localGeneration.set(storage, known)
+        }
+        if (known.rowIds && !known.rowIds.has(id)) return false
+        const key = rowKey(generation, id)
+        const prior = storage.getItem(key)
+        const edits = { ...(prior ? Object.fromEntries(parseEdits(prior)) : {}), ...patch }
+        // A one-element entry clears an optional field after JSON round-trip.
+        storage.setItem(key, JSON.stringify(Object.entries(edits).map(([field, value]) => value === undefined ? [field] : [field, value])))
+        // A different window may publish a new base between our generation read
+        // and this write. Reapply the same fields to that generation once.
+        if (generationOf(storage.getItem(SESSION_STORAGE_KEY)) === generation) return true
+        continue
+      }
+      // Small and legacy mirrors update the latest durable row, including unrelated
+      // metadata, unresolved sessions, and turns that this window may not have seen.
+      const durable = JSON.parse(readSessionSnapshot(storage)!)
+      const envelope = parseEnvelope(durable)
+      if (!envelope) return false
+      const sessions = envelope.sessions as Array<PersistedSession | LegacySession>
+      const index = sessions.findIndex(row => row.id === id)
+      if (index < 0) return false
+      sessions[index] = { ...sessions[index], ...patch }
+      return persistSnapshot(storage, sessions, envelope.turns as Turn[])
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+export function persistSessions(storage: StorageLike, sessions: PersistedSession[], turns: Turn[] = []): boolean {
+  return persistSnapshot(storage, sessions, turns)
 }
 
 /**
@@ -258,14 +383,7 @@ export function persistSessionsWithUnresolved(
   unresolved: readonly LegacySession[],
   turns: Turn[] = [],
 ): boolean {
-  try {
-    storage.setItem(SESSION_STORAGE_KEY, serializeSessions([...sessions, ...unresolved], turns))
-    return true
-  } catch {
-    // 存储不可用/写满：与 persistSessions 同理，返回 false 交调用方提升为可见状态
-    //（CR-001 场景下保留 unresolved 现场的原始数据仍在盘上，未被破坏）
-    return false
-  }
+  return persistSnapshot(storage, unresolved.length ? [...sessions, ...unresolved] : sessions, turns)
 }
 
 /**
@@ -275,9 +393,14 @@ export function persistSessionsWithUnresolved(
  * - corrupt：不写回，保留现场供诊断。
  */
 export function loadSessions(storage: StorageLike, profiles: PersistedProfile[], hints?: OwnerHints): SessionHydrationResult {
+  localGeneration.delete(storage)
   const ownerHints = hints ?? { activeSessionByAgent: {} }
-  const currentRaw = storage.getItem(SESSION_STORAGE_KEY)
-  const current = parseStoredSessions(currentRaw, profiles, ownerHints)
+  let current: SessionHydrationResult | null
+  try {
+    current = parseStoredSessions(readSessionSnapshot(storage), profiles, ownerHints)
+  } catch {
+    current = { kind: 'corrupt', message: '会话缓存无法解析' }
+  }
   // 新 key 有可用数据（ready / needs-owner-resolution）时以它为准；损坏结果不视为权威
   if (current && current.kind !== 'corrupt') {
     if (current.kind === 'ready' && current.sessions.length > 0) persistSessions(storage, current.sessions, current.turns ?? [])
@@ -290,8 +413,7 @@ export function loadSessions(storage: StorageLike, profiles: PersistedProfile[],
   const legacy = parseStoredSessions(legacyRaw, profiles, ownerHints)
   if (!legacy) return current ?? { kind: 'ready', sessions: [] }
   if (legacy.kind === 'ready') {
-    persistSessions(storage, legacy.sessions, legacy.turns ?? [])
-    storage.removeItem(LEGACY_SESSION_STORAGE_KEY)
+    if (persistSessions(storage, legacy.sessions, legacy.turns ?? [])) storage.removeItem(LEGACY_SESSION_STORAGE_KEY)
   }
   return legacy
 }

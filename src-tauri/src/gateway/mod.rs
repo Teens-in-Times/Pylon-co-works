@@ -382,6 +382,16 @@ impl GatewayCore {
             .unwrap_or_default()
     }
 
+    /// Release the adapter's dedup slot when delivery can be retried.
+    pub(crate) fn rollback_ingest_seen(&self, resolved: &ResolvedIngest) {
+        if let (Some(msg_id), Some(adapter)) = (
+            resolved.msg_id.as_deref(),
+            self.adapter_for_source(&resolved.source),
+        ) {
+            adapter.rollback_seen(msg_id);
+        }
+    }
+
     /// 触发 ingest 发送（B10.3：按 binding 路由到 runtime，未绑定回退 active agent）。
     /// 由适配器在白名单/去重通过后调用。
     pub fn dispatch_ingest(&self, resolved: &ResolvedIngest) {

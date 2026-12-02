@@ -81,7 +81,7 @@ describe('searchAllMessagesTauri（#445 命中行两阶段）', () => {
 
     const { results, truncated } = await searchAllMessagesTauri('needle')
 
-    expect(repoRef.current.searchHits).toHaveBeenCalledWith('needle', 50)
+    expect(repoRef.current.searchHits).toHaveBeenCalledWith('needle', 51)
     expect(invokeMock).toHaveBeenCalledWith('evt_search_rows', { ownerKey: OWNER_KEY, sequences: [3], capTypedPayload: true })
     expect(repoRef.current.loadAllPreferUnits).not.toHaveBeenCalled()
     expect(truncated).toBe(false)
@@ -161,6 +161,31 @@ describe('searchAllMessagesTauri（#445 命中行两阶段）', () => {
       messageId: 'msg-1',
       snippet: 'the needle text inside unit',
     })
+  })
+
+  it('candidate lookahead marks a partially searched journal even when all checked rows fail text verification', async () => {
+    repoRef.current.searchHits.mockResolvedValue(Array.from({ length: 51 }, (_, i) => hit(i + 1)))
+    invokeMock.mockImplementation(async (_cmd, { sequences }: { sequences: number[] }) =>
+      sequences.map(n => row(n, 'user.message', { metadata: 'needle' }, { text: n === 51 ? 'needle' : 'other' })))
+    expect(await searchAllMessagesTauri('needle')).toEqual({ results: [], truncated: true })
+    const checked = invokeMock.mock.calls.flatMap(([, args]) => args.sequences as number[])
+    expect(checked).toHaveLength(50)
+    expect(checked).not.toContain(51)
+  })
+
+  it('aborting the first read prevents later batches and projection', async () => {
+    const request = new AbortController()
+    repoRef.current.searchHits.mockResolvedValue(Array.from({ length: 24 }, (_, i) => hit(i + 1)))
+    invokeMock.mockImplementationOnce(async () => { request.abort(); return [] })
+    await expect(searchAllMessagesTauri('needle', request.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('maps migrated sessions to their durable history profile', async () => {
+    sessionsRef.current = [{ ...session('s1'), profileId: 'new-profile', historyProfileId: 'p1' }]
+    repoRef.current.searchHits.mockResolvedValue([hit(1)])
+    invokeMock.mockResolvedValue([row(1, 'user.message', {}, { text: 'needle' })])
+    expect((await searchAllMessagesTauri('needle')).results.map(result => result.sessionId)).toEqual(['s1'])
   })
 
   it('搜索失败传递给页面的错误与重试状态', async () => {

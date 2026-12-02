@@ -418,50 +418,9 @@ impl TestHarness {
         }))
     }
 
-    /// 接线 gateway ingest handler（镜像 run() setup 的绑定路由 + 发送链路：
-    /// ingest → agent runtime → send_prompt_core）。
+    /// Install the production adapter dispatch pipeline on the mock Tauri host.
     pub fn wire_gateway_ingest(&self) {
-        use crate::session::send_prompt_core;
-        let app_handle = self.app.handle().clone();
-        let window = self.window.as_ref().window();
-        let state = self.app.state::<crate::AppState>();
-        state.gateway.set_ingest_handler(Arc::new(
-            move |resolved: &crate::gateway::ResolvedIngest| {
-                let app = app_handle.clone();
-                let window = window.clone();
-                let resolved = resolved.clone();
-                tokio::spawn(async move {
-                    let state = app.state::<crate::AppState>();
-                    let agent_id = resolved
-                        .binding
-                        .as_ref()
-                        .map(|binding| binding.agent_id.clone())
-                        .unwrap_or_default();
-                    let runtime = state.inner().runtimes.get_or_create(&agent_id);
-                    if let Err(error) = send_prompt_core(
-                        state.inner(),
-                        &runtime,
-                        Some(&window),
-                        &state.gateway,
-                        &crate::session::PromptContext {
-                            source: resolved.source.clone(),
-                            profile_id: None,
-                            content: resolved.content.clone(),
-                            persona: String::new(),
-                            session_prompt: None,
-                            attachments: None,
-                            mcp_servers: None,
-                            cwd: None,
-                            known_peri_id: None,
-                        },
-                    )
-                    .await
-                    {
-                        tracing::warn!("ingest send failed: {error}");
-                    }
-                });
-            },
-        ));
+        crate::setup_install_gateway_ingest_handler(&self.app);
     }
 
     /// 轮询等待 active runtime 建立平台会话映射（ingest 链路通的证据）。
@@ -1067,6 +1026,148 @@ pub struct ModelStateView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn gateway_harness(agent: &str, gateway_yaml: &str) -> TestHarness {
+        let harness = TestHarness::boot(
+            HarnessConfig::new()
+                .with_fake_agent(agent, &["--scenario", "stream", "--session-id", "incoming"])
+                .with_gateway_yaml(gateway_yaml),
+        )
+        .await;
+        harness.register_qq_platform("http://127.0.0.1:1", "local-test");
+        harness
+    }
+
+    fn accept_platform_message(harness: &TestHarness) -> Option<crate::gateway::ResolvedIngest> {
+        harness
+            .qq_adapter
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .handle_incoming("qq:group:123", "same-id", "hello", Some("member"), None)
+            .unwrap()
+    }
+
+    fn outgoing_prompt_count(runtime: &crate::runtime::AgentRuntime) -> usize {
+        runtime
+            .snapshot_acp()
+            .wire_trace()
+            .unwrap()
+            .snapshot()
+            .iter()
+            .filter(|record| {
+                record.method.as_deref() == Some("session/prompt")
+                    && record.direction == crate::acp::WireDirection::PylonToAgent
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn gateway_ingress_waits_for_activation_and_keeps_gui_source_guard() {
+        use crate::agent::runtime::AgentLifecycleStatus;
+        let agent = "gateway-handshake";
+        let harness = gateway_harness(agent, "gateway: {}").await;
+        let source = "qq:group:123";
+        let error = harness
+            .send_message(agent, source, None, "from GUI", "")
+            .await
+            .unwrap_err();
+        assert!(error.contains("invalid GUI source"));
+        let state = harness.state();
+        let runtime = harness.runtime(agent).unwrap();
+        for (index, pending) in [
+            AgentLifecycleStatus::Connecting,
+            AgentLifecycleStatus::Reconnecting,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg_id = format!("in-flight-{index}");
+            let resolved = harness
+                .qq_adapter
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .handle_incoming(source, &msg_id, "from adapter", Some("member"), None)
+                .unwrap()
+                .unwrap();
+            let window = harness.window().as_ref().window();
+            // A connected agent can also deliver while the main window is absent.
+            let host_window = (index == 0).then_some(&window);
+            let delivery = crate::dispatch_gateway_ingest(&state, host_window, &resolved);
+            tokio::pin!(delivery);
+            {
+                use std::future::Future;
+                let _activation = runtime.agent_lifecycle.lock().await;
+                runtime.agent_runtime.lock().unwrap().status = pending;
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(delivery.as_mut().poll(&mut context).is_pending());
+                assert_eq!(outgoing_prompt_count(&runtime), index);
+                runtime.agent_runtime.lock().unwrap().status = AgentLifecycleStatus::Connected;
+            }
+            delivery.await;
+            assert_eq!(outgoing_prompt_count(&runtime), index + 1);
+            assert!(harness
+                .qq_handle_incoming(source, &msg_id, "duplicate", Some("member"))
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_ingress_connection_failure_releases_the_slot_for_replay() {
+        use crate::agent::runtime::AgentLifecycleStatus;
+        let agent = "gateway-retry";
+        let harness = gateway_harness(agent, "gateway: {}").await;
+        let state = harness.state();
+        let runtime = harness.runtime(agent).unwrap();
+        let saved = state.config.agents.lock().unwrap()[agent].clone();
+        state
+            .config
+            .agents
+            .lock()
+            .unwrap()
+            .get_mut(agent)
+            .unwrap()
+            .exe = "pylon-intentionally-absent-768".to_string();
+        runtime.agent_runtime.lock().unwrap().status = AgentLifecycleStatus::Disconnected;
+        let window = harness.window().as_ref().window();
+        crate::dispatch_gateway_ingest(
+            &state,
+            Some(&window),
+            &accept_platform_message(&harness).unwrap(),
+        )
+        .await;
+        assert_eq!(outgoing_prompt_count(&runtime), 0);
+        state
+            .config
+            .agents
+            .lock()
+            .unwrap()
+            .insert(agent.to_string(), saved);
+        let retry = accept_platform_message(&harness).expect("failed handshake must allow replay");
+        crate::dispatch_gateway_ingest(&state, Some(&window), &retry).await;
+        assert_eq!(outgoing_prompt_count(&runtime), 1);
+        assert!(accept_platform_message(&harness).is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_ingress_reject_policy_keeps_unbound_messages_off_the_wire() {
+        let agent = "gateway-reject";
+        let harness = gateway_harness(agent, "gateway:\n  unbound_policy: reject\n").await;
+        let state = harness.state();
+        let resolved = accept_platform_message(&harness).unwrap();
+        crate::dispatch_gateway_ingest(
+            &state,
+            Some(&harness.window().as_ref().window()),
+            &resolved,
+        )
+        .await;
+        assert_eq!(outgoing_prompt_count(&harness.runtime(agent).unwrap()), 0);
+        assert!(accept_platform_message(&harness).is_none());
+    }
 
     /// 验收 19（temp 生存期）：harness TempPath 清理后路径不存在。
     #[test]

@@ -51,6 +51,39 @@ beforeEach(() => {
 })
 
 describe('switch agent status race（事件早到/晚到/查询失败）', () => {
+  it('a newer owner can navigate while the previous status response is still pending', async () => {
+    const status = deferred<AgentStatusPayload>()
+    const read = vi.fn(() => status.promise)
+    const open = vi.fn()
+    const first = createStoreDeps({ fetchAgentStatus: read, openAgentSheet: open })
+    const older = switchAgentTransaction('b', 'B', first.deps)
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1))
+    const latest = createStoreDeps({ openAgentSheet: open })
+    expect((await switchAgentTransaction('c', 'C', latest.deps)).ok).toBe(true)
+    status.resolve({ status: 'connected', generation: 3 })
+    expect(await older).toMatchObject({ ok: false, kind: 'superseded' })
+    expect(open.mock.calls).toEqual([['c', 'C']])
+    expect(first.calls).not.toContain('applyStatus:b')
+    expect(first.calls).not.toContain('dispatch')
+  })
+
+  it('serializes backend writes, skips superseded queued owners, and applies the last selection', async () => {
+    const gate = deferred<void>()
+    const first = createStoreDeps({ switchAgent: () => gate.promise })
+    const older = switchAgentTransaction('b', 'B', first.deps)
+    const skipped = createStoreDeps()
+    const middle = switchAgentTransaction('c', 'C', skipped.deps)
+    const latest = createStoreDeps()
+    const last = switchAgentTransaction('a', 'A', latest.deps)
+    expect(latest.calls).toEqual([])
+    gate.resolve()
+    expect(await older).toMatchObject({ kind: 'superseded' })
+    expect(await middle).toMatchObject({ kind: 'superseded' })
+    expect((await last).ok).toBe(true)
+    expect(skipped.calls).toEqual([])
+    expect(latest.calls).toContain('setActive:a')
+  })
+
   it('事件早到：switch 挂起期间到达的 connected 事件不被 reset 清空，最终以快照对账且不变 unknown', async () => {
     useRuntimeStore.setState({
       liveGenerating: 'old:session',

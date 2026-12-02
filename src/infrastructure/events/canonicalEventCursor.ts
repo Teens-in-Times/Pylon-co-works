@@ -50,26 +50,34 @@ function spanStartOf(event: CanonicalEventRow): number | undefined {
  * Callers do not manage locks, pagination, duplicate suppression, or partial failures.
  */
 export class CanonicalEventCursor {
-  private readonly cursors = new Map<string, number>()
-  private readonly tails = new Map<string, Promise<void>>()
+  private readonly owners = new Map<string, { sequence: number; tail: Promise<void> }>()
 
   constructor(private readonly repository: Pick<CanonicalEventRepository, 'list'>) {}
 
+  private ownerState(ownerKey: string) {
+    let state = this.owners.get(ownerKey)
+    if (!state) {
+      state = { sequence: 0, tail: Promise.resolve() }
+      this.owners.set(ownerKey, state)
+    }
+    return state
+  }
+
   seed(ownerKey: string, sequence: number): void {
     if (!Number.isSafeInteger(sequence) || sequence < 0) return
-    this.cursors.set(ownerKey, Math.max(this.cursors.get(ownerKey) ?? 0, sequence))
+    const state = this.ownerState(ownerKey)
+    state.sequence = Math.max(state.sequence, sequence)
   }
 
   cursor(ownerKey: string): number {
-    return this.cursors.get(ownerKey) ?? 0
+    return this.owners.get(ownerKey)?.sequence ?? 0
   }
 
   forget(ownerKey: string): void {
-    this.cursors.delete(ownerKey)
-    this.tails.delete(ownerKey)
+    this.owners.delete(ownerKey)
   }
 
-  accept(value: unknown, consume: CanonicalEventConsumer): Promise<void> {
+  accept(value: unknown, consume: CanonicalEventConsumer): Promise<boolean> {
     const current = normalizeCanonicalEventRow(value)
     const problems = validateCanonicalEvent(current)
     if (problems.length > 0) {
@@ -79,10 +87,12 @@ export class CanonicalEventCursor {
       ))
     }
     const ownerKey = toCanonicalOwnerKey(current.owner)
-    const previous = this.tails.get(ownerKey) ?? Promise.resolve()
-    const run = previous.catch(() => {}).then(async () => {
-      let cursor = this.cursor(ownerKey)
-      if (current.sequence <= cursor) return
+    const state = this.ownerState(ownerKey)
+    const active = () => this.owners.get(ownerKey) === state
+    const run = state.tail.then(async () => {
+      if (!active()) return false
+      const cursor = state.sequence
+      if (current.sequence <= cursor) return true
       // ADR-0016：到货行**自己覆盖**游标下一号时无需补读——跨度行就是那个「缺号」的承载者。
       // 只有确实存在真空（单行但编号跳号，或跨度起点晚于游标下一号）才回库补读。
       const spanStart = spanStartOf(current)
@@ -91,6 +101,9 @@ export class CanonicalEventCursor {
         ? [current]
         : await loadCanonicalEventRange(this.repository, ownerKey, cursor, current.sequence)
       for (const event of batch) {
+        if (!active()) return false
+        const cursor = state.sequence
+        if (event.sequence <= cursor) continue
         // 单行行要求「下一号 == 自身 sequence」；聚合行要求「跨度覆盖下一号」。
         const eventSpanStart = spanStartOf(event)
         const eventCoversNext = eventSpanStart === undefined
@@ -103,17 +116,21 @@ export class CanonicalEventCursor {
           )
         }
         await consume(event, event.sequence === current.sequence)
-        cursor = event.sequence
-        this.cursors.set(ownerKey, cursor)
+        state.sequence = Math.max(state.sequence, event.sequence)
       }
-      if (cursor !== current.sequence) {
+      if (!active()) return false
+      if (state.sequence < current.sequence) {
         throw new CanonicalEventCursorError(
           'canonical_gap_unrecoverable',
-          `Canonical gap for ${ownerKey}: expected through ${current.sequence}, recovered through ${cursor}`,
+          `Canonical gap for ${ownerKey}: expected through ${current.sequence}, recovered through ${state.sequence}`,
         )
       }
+      return true
+    }).catch(error => {
+      if (!active()) return false
+      throw error
     })
-    this.tails.set(ownerKey, run.then(() => {}, () => {}))
+    state.tail = run.then(() => {}, () => {})
     return run
   }
 }

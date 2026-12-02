@@ -135,6 +135,22 @@ describe('FileTabView 编辑器模式（0-A1 单内核）', () => {
     expect(fileEditorView().state.doc.toString()).toBe('const x = 999')
   })
 
+  it('磁盘读取期间键入的草稿保留并上报冲突', async () => {
+    const onExternalChange = vi.fn()
+    const { summaries } = renderEditor({ onExternalChange })
+    const editor = await waitForFileEditor('const x = 1')
+    let finishRead!: (result: ReturnType<typeof readTextResult>) => void
+    const read = vi.fn(() => new Promise<ReturnType<typeof readTextResult>>(resolve => { finishRead = resolve }))
+    invoke.mockImplementation(read)
+    useWorkspaceStore.setState({ touchVersions: { [touchedFileVersionKey({ agentId: 'agent-test', source: 'ws-a' }, 'src/a.ts')]: 1 } })
+    await waitFor(() => expect(read).toHaveBeenCalledOnce())
+    replaceFileEditorValue(editor, 'my unsaved draft')
+    finishRead(readTextResult('agent disk revision'))
+    await waitFor(() => expect(onExternalChange).toHaveBeenCalledOnce())
+    expect(editor.state.doc.toString()).toBe('my unsaved draft')
+    expect(lastSummary(summaries).dirty).toBe(true)
+  })
+
   it('编辑中 touchVersion 递增但用户未改 → 内容安全刷新到磁盘', async () => {
     const onExternalChange = vi.fn()
     const onContentReady = vi.fn()

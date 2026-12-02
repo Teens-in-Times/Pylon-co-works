@@ -11,7 +11,7 @@ import { reportRuntimeError } from '../../app/runtimeError.ts'
 import { toAgentContextKey } from '../../domains/agent/agentContext'
 import { sessionUiStore } from '../../domains/workbench/sessionUiStore.ts'
 import { createSessionUiSignal } from '../../renderers/solid-workbench/adapters/sessionUiSignal.solid.tsx'
-import { searchValuesMatchQuery } from '../../domains/chat/messageSearchIndex'
+import { createSearchValuesMatcher } from '../../domains/chat/messageSearchIndex'
 import type { SessionUiKey } from '../../domains/workbench/sessionUiStore.ts'
 import type { WorkbenchDocument } from '../../domains/workbench/workbenchProjector.ts'
 import type { WorkbenchHostPort } from '../../plugin-runtime/renderers/workbenchHostPort.ts'
@@ -93,6 +93,8 @@ export default function AgentContextPanel(props: AgentContextPanelProps) {
   const source = () => props.ctx.sessionSource(sessionId())
   const hostPort = createActiveWorkbenchHostPort(() => props.sheet.id)
   const hostDocument = createHostDocument(hostPort)
+  const messages = createMemo(() => hostDocument()?.messages)
+  const activities = createMemo(() => hostDocument()?.activities)
   const [legacySearchQuery, setLegacySearchQuery] = createSessionUiState(sessionId, 'search-query', '')
   const [legacySearchIndex, setLegacySearchIndex] = createSessionUiState(sessionId, 'search-index', 0)
   const searchQuery = createHostSessionUiValue(hostPort, sessionId, 'search-query', legacySearchQuery)
@@ -126,14 +128,23 @@ export default function AgentContextPanel(props: AgentContextPanelProps) {
 
   // P52 D4：controller legacy 消息回退已退役——搜索命中只来自当前 Sheet 发布的
   // Workbench Host Port（canonical document）；无 Host Port 时无命中。
+  const matchMessage = createMemo(() => {
+    const term = searchQuery().trim()
+    if (!term) return undefined
+    const match = createSearchValuesMatcher(term)
+    // A frozen row can be reused across many tail updates. Retain just its boolean for this query.
+    const byMessage = new WeakMap<WorkbenchDocument['messages'][number], boolean>()
+    return (message: WorkbenchDocument['messages'][number]) => {
+      const known = byMessage.get(message)
+      if (known !== undefined) return known
+      const found = match([message.source.provider, message.content, message.parts])
+      byMessage.set(message, found)
+      return found
+    }
+  })
   const matches = createMemo(() => {
-    const query = searchQuery()
-    if (!query.trim() || !hostPort()) return []
-    return (hostDocument()?.messages ?? []).filter(message => searchValuesMatchQuery([
-      message.source.provider,
-      message.content,
-      message.parts,
-    ], query))
+    const predicate = matchMessage()
+    return predicate ? (messages() ?? []).filter(predicate) : []
   })
   const setSearchQuery = (value: string) => {
     setLegacySearchQuery(value)
@@ -165,7 +176,7 @@ export default function AgentContextPanel(props: AgentContextPanelProps) {
   const workspaces = createZustandSignal(useWorkspaceEntityStore, state => state.workspaces)
   const currentSession = createMemo(() => identitySessions().find(session => session.id === sessionId()))
   const rootPath = createMemo(() => workspaces().find(workspace => workspace.id === currentSession()?.workspaceId)?.rootPath || currentSession()?.workdir)
-  const resources = createMemo(() => collectWorkspaceResources(hostDocument()))
+  const resources = createMemo(() => collectWorkspaceResources({ messages: messages() ?? [], activities: activities() ?? [] }))
   const searchOpen = createHostSessionUiValue(hostPort, sessionId, 'search-open', () => false)
   createEffect(() => {
     searchQuery()
